@@ -52,6 +52,7 @@ lease_valid_states = [
     'backup',
 ]
 sort_valid_inet = [
+    'client_id',
     'end',
     'mac',
     'hostname',
@@ -83,6 +84,15 @@ ArgState = typing.Literal[
 ArgOrigin = typing.Literal['local', 'remote']
 
 
+def _normalize_key(k):
+    from re import sub
+
+    """ Replace hyphens from the VyOS CLI with underscores for Kea """
+    if k:
+        return sub(r'-', '_', k)
+    else:
+        return k
+
 def _get_raw_server_leases(
     config, family='inet', vrf='', pool=None, sorted=None, state=[], origin=None
 ) -> list:
@@ -91,6 +101,7 @@ def _get_raw_server_leases(
 
     mappings = kea_get_server_leases(config, inet_suffix, vrf, pools, state, origin)
 
+    sorted = _normalize_key(sorted)
     if sorted:
         if sorted == 'ip':
             mappings.sort(key=lambda x: ip_address(val) if (val := x.get('ip')) else '')
@@ -116,8 +127,20 @@ def _get_formatted_server_leases(raw_data, family='inet'):
             pool = lease.get('pool')
             hostname = lease.get('hostname')
             origin = lease.get('origin')
+            client_id = lease.get('client_id')
             data_entries.append(
-                [ipaddr, hw_addr, state, start, end, remain, pool, hostname, origin]
+                [
+                    ipaddr,
+                    hw_addr,
+                    state,
+                    start,
+                    end,
+                    remain,
+                    pool,
+                    hostname,
+                    origin,
+                    client_id,
+                ]
             )
 
         headers = [
@@ -130,6 +153,7 @@ def _get_formatted_server_leases(raw_data, family='inet'):
             'Pool',
             'Hostname',
             'Origin',
+            'Client ID',
         ]
 
     if family == 'inet6':
@@ -234,6 +258,7 @@ def _get_raw_server_static_mappings(config, family='inet', pool=None, sorted=Non
 
     mappings = kea_get_static_mappings(config, inet_suffix, pools)
 
+    sorted = _normalize_key(sorted)
     if sorted:
         if sorted == 'ip':
             mappings.sort(key=lambda x: ip_address(val) if (val := x.get('ip')) else '')
@@ -424,6 +449,7 @@ def show_server_leases(
             raise vyos.opmode.IncorrectValue(f'DHCP{v} pool "{pool}" does not exist!')
 
     sort_valid = sort_valid_inet6 if family == 'inet6' else sort_valid_inet
+    sorted = _normalize_key(sorted)
     if sorted and sorted not in sort_valid:
         raise vyos.opmode.IncorrectValue(f'DHCP{v} sort "{sorted}" is invalid!')
 
@@ -484,6 +510,7 @@ def show_server_static_mappings(
         else:
             raise vyos.opmode.IncorrectValue(f'DHCP{v} pool "{pool}" does not exist!')
 
+    sorted = _normalize_key(sorted)
     if sorted and sorted not in mapping_sort_valid:
         raise vyos.opmode.IncorrectValue(f'DHCP{v} sort "{sorted}" is invalid!')
 
