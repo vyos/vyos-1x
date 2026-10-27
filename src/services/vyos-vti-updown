@@ -1,0 +1,638 @@
+#!/usr/bin/env python3
+#
+# Copyright (C) VyOS Inc.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License version 2 or later as
+# published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+# Keep the admin state of VTI interfaces in sync with kernel XFRM states.
+#
+# No tunnel state is kept here, every decision is recomputed from scratch.
+# An enabled VTI is wanted 'up' iff
+#  - the kernel holds at least one XFRM state with the VTI's if_id
+#    ('ip xfrm state list nokeys'), or
+#  - a remote-access connection bound to it is loaded in charon (the VTI
+#    stays up without connected clients).
+# Otherwise, and always when disabled or not configured, it is wanted 'down'.
+#
+# Two processes:
+#  - main:   listens for VICI 'child-updown' events and only forwards them
+#            (plus charon availability and SIGHUP reload requests) into a
+#            queue. It never blocks on a reconcile.
+#  - worker: consumes the queue, coalesces bursts into one reconcile and runs
+#            a periodic safety reconcile every RESYNC seconds.
+#
+# This process is the only one that brings a VTI 'up'. Conf mode only ever
+# takes VTIs 'down' (disable) and sends SIGHUP to request a config reload.
+#
+# Started/stopped by 'conf_mode/vpn_ipsec.py' along with charon.
+
+import collections
+import json
+import multiprocessing
+import os
+import queue
+import re
+import signal
+import socket
+import syslog
+import time
+import traceback
+from dataclasses import dataclass
+
+import vici
+
+from vyos.configdict import get_interface_dict
+from vyos.configquery import ConfigTreeQuery
+from vyos.ifconfig import VTIIf
+from vyos.template import dot_colon_to_dash
+from vyos.utils.commit import commit_in_progress2
+from vyos.utils.dict import dict_search
+from vyos.utils.process import cmdl
+from vyos.utils.process import is_systemd_service_running
+
+SYSLOG_IDENT = 'vyos-vti-updown'
+VICI_SOCKET = '/var/run/charon.vici'
+EVENTS = ['child-updown']
+
+TICK = 1.0  # Housekeeping interval of both processes, also the event debounce window
+RESYNC = 120.0  # Periodic safety reconcile
+RETRY = 3.0  # Reconnect interval while charon is not running, retry after errors
+STOP_TIMEOUT = 30.0  # How long the main process waits for the worker on stop
+
+# Queue messages are (kind, name, payload) tuples
+MSG_EVENT = 'event'  # VICI event: name, message
+MSG_CHARON = 'charon'  # Charon availability changed
+MSG_RELOAD = 'reload'  # Config reload requested (SIGHUP)
+MSG_STOP = 'stop'  # Final pass and exit
+
+CONFIG_ARGS = {
+    'key_mangling': ('-', '_'),
+    'get_first_key': True,
+    'no_tag_node_value_mangle': True,
+}
+
+
+def log(message: str, priority=syslog.LOG_INFO, trace=False):
+    if trace:
+        message = f'{message.strip()}\n{traceback.format_exc()}'
+    syslog.syslog(priority, message)
+
+
+def natural_sort_key(string: str) -> str:
+    """Convert a string into a format suitable for natural sorting"""
+    return re.sub(r'(\d+)', lambda num: f'{int(num[0]):010d}', string)
+
+
+def hex2int(value: str) -> int:
+    """Convert a hex string to integer, with or without '0x'"""
+    return int(value, 16)
+
+
+def _str(value) -> str:
+    return value.decode() if isinstance(value, bytes) else value
+
+
+def vici_socket(timeout: float | None = None) -> socket.socket | None:
+    """Return a socket connected to charon, or None if charon is not running"""
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect(VICI_SOCKET)
+        return sock
+    except (FileNotFoundError, ConnectionRefusedError):
+        sock.close()
+        return None
+
+
+def describe_event(name, message) -> str:
+    """One line describing a VICI 'child-updown' event"""
+
+    direction = 'up' if message and 'up' in message else 'down'
+    parts = []
+    for ike_name, ike_sa in (message or {}).items():
+        if not isinstance(ike_sa, dict):
+            continue
+
+        children = ', '.join(
+            f'{_str(child_name)} uid {_str(child.get("uniqueid"))} '
+            f'if_id {_str(child.get("if-id-in", "-"))} state {_str(child.get("state"))}'
+            for child_name, child in ike_sa.get('child-sas', {}).items()
+        )
+        ike = f'{_str(ike_name)} (IKE_SA uid {_str(ike_sa.get("uniqueid"))})'
+        parts.append(f'{ike} [{children}]' if children else ike)
+
+    return f'Event `{_str(name)}` {direction}: {"; ".join(parts) or "-"}'
+
+
+@dataclass(frozen=True, slots=True)
+class XFRMState:
+    """One kernel XFRM state (SA), as listed by 'ip xfrm state list nokeys'"""
+
+    src: str
+    dst: str
+    spi: int
+    if_id: int
+    direction: str
+
+    _BLOCK = re.compile(r'^src (\S+) dst (\S+)$(.*?)(?=^src |\Z)', re.M | re.S)
+    _SPI = re.compile(r'\bspi (0x[0-9a-f]+)')
+    _IF_ID = re.compile(r'\bif_id (0x[0-9a-f]+)')
+    _DIR = re.compile(r'^\s+dir (in|out)\s*$', re.M)
+
+    def __str__(self):
+        return f'spi {self.spi:#010x} dir {self.direction}'
+
+    @classmethod
+    def parse(cls, output: str) -> list['XFRMState']:
+        """Parse 'ip xfrm state list' output in a single pass over its lines"""
+
+        results = []
+        for src, dst, body in cls._BLOCK.findall(output):
+            spi_match, if_id_match = cls._SPI.search(body), cls._IF_ID.search(body)
+            if not spi_match or not if_id_match:
+                continue
+
+            spi = hex2int(spi_match.group(1))
+            if_id = hex2int(if_id_match.group(1))
+            if not spi or not if_id:
+                continue
+
+            dir_match = cls._DIR.search(body)
+            direction = dir_match.group(1) if dir_match else ''
+
+            result = cls(src, dst, spi, if_id, direction)
+            results.append(result)
+
+        return results
+
+
+def xfrm_states() -> dict[int, list[XFRMState]]:
+    """Return {if_id: [XFRMState]} of the SAs installed on xfrm interfaces"""
+
+    output = cmdl(['ip', 'xfrm', 'state', 'list', 'nokeys'])
+
+    results = collections.defaultdict(list)
+    for state in XFRMState.parse(output):
+        results[state.if_id].append(state)
+
+    return results
+
+
+@dataclass(frozen=True, slots=True)
+class VTIConfig:
+    """Intent from the CLI config"""
+
+    # Enabled VTI interfaces
+    enabled: frozenset[str]
+
+    # {VTI: enabled 'ra-*' bound to it}
+    remote_access: dict[str, frozenset[str]]
+
+    # {VTI: enabled peer name bound to it}
+    site_to_site: dict[str, frozenset[str]]
+
+    @classmethod
+    def from_dicts(cls, vti: dict, ipsec: dict) -> 'VTIConfig':
+        """Inputs: config dicts of 'interfaces vti' and 'vpn ipsec'"""
+
+        enabled = frozenset(name for name, cfg in vti.items() if 'disable' not in cfg)
+
+        remote_access = collections.defaultdict(set)
+        for name, cfg in dict_search('remote_access.connection', ipsec, {}).items():
+            bind = cfg.get('bind')
+            if bind in enabled and 'disable' not in cfg:
+                # ipsec/swanctl/remote_access.j2: ra-{{ name }}
+                remote_access[bind].add(f'ra-{name}')
+
+        site_to_site = collections.defaultdict(set)
+        for peer, cfg in dict_search('site_to_site.peer', ipsec, {}).items():
+            bind = dict_search('vti.bind', cfg)
+            if bind in enabled and 'disable' not in cfg:
+                # ipsec/swanctl/peer.j2: peer.replace("@", "") | dot_colon_to_dash
+                conn = dot_colon_to_dash(peer.replace('@', ''))
+                site_to_site[bind].add(conn)
+
+        return cls(
+            enabled,
+            {k: frozenset(v) for k, v in remote_access.items()},
+            {k: frozenset(v) for k, v in site_to_site.items()},
+        )
+
+    @classmethod
+    def load(cls) -> 'VTIConfig':
+        config_tree = ConfigTreeQuery()
+        config = cls.from_dicts(
+            config_tree.get_config_dict(['interfaces', 'vti'], **CONFIG_ARGS),
+            config_tree.get_config_dict(['vpn', 'ipsec'], **CONFIG_ARGS),
+        )
+
+        log(f'Config loaded: {config}')
+        return config
+
+    def __str__(self):
+        def _pretty_dict(d: dict[str, frozenset[str]]):
+            items = sorted(d.items(), key=lambda item: natural_sort_key(item[0]))
+            return ', '.join(f'{k}: {sorted(v)}' for k, v in items)
+
+        enabled = ', '.join(sorted(self.enabled, key=natural_sort_key))
+        remote_access = _pretty_dict(self.remote_access)
+        site_to_site = _pretty_dict(self.site_to_site)
+        return f'enabled VTI {enabled}, remote-access {{{remote_access}}}, site-to-site {{{site_to_site}}}'
+
+
+@dataclass(frozen=True, slots=True)
+class VTILink:
+    """One VTI interface as present in the kernel"""
+
+    ifname: str
+    if_id: int
+    is_up: bool
+
+    @classmethod
+    def all(cls) -> list['VTILink']:
+        """Return all VTI (xfrm) interfaces, sorted by name"""
+
+        command = ['ip', '--detail', '--json', 'link', 'show', 'type', 'xfrm']
+        links = []
+        for link in json.loads(cmdl(command) or '[]'):
+            ifname = link['ifname']
+            if_id = dict_search('linkinfo.info_data.if_id', link)
+            if not ifname.startswith('vti') or if_id is None:
+                continue
+
+            if isinstance(if_id, str):
+                if_id = hex2int(if_id)
+            links.append(cls(ifname, if_id, 'UP' in link.get('flags', [])))
+
+        return sorted(links, key=lambda link: natural_sort_key(link.ifname))
+
+    def set_admin_state(self, state: str, config_tree: ConfigTreeQuery):
+        vtiif = VTIIf(self.ifname, create=False)
+        if state == 'down':
+            vtiif.set_admin_state(state)
+            return
+
+        path = ['interfaces', 'vti']
+        _, ifconfig = get_interface_dict(config_tree.config, path, self.ifname)
+
+        vtiif.update(ifconfig)
+        vtiif.set_admin_state(state, force_up=True)
+
+
+def wanted_state(
+    link: VTILink,
+    states: dict[int, list[XFRMState]],
+    vticonfig: VTIConfig,
+) -> tuple[bool, str]:
+    """Return (wanted up, reason). Pure function of its inputs"""
+
+    if link.ifname not in vticonfig.enabled:
+        return False, 'disabled or not configured'
+
+    if vticonfig.remote_access.get(link.ifname):
+        return True, 'remote-access connection loaded'
+
+    if vticonfig.site_to_site.get(link.ifname):
+        link_states = states.get(link.if_id, [])
+        if link_states:
+            count, names = len(link_states), ', '.join(map(str, link_states))
+            return True, f'{count} XFRM state(s): {names}'
+        else:
+            return False, 'no XFRM state'
+
+    return False, f'{link.ifname} is not fully configured'
+
+
+def reconcile(vticonfig: VTIConfig, force_down: bool = False):
+    """Bring VTI admin state in line with kernel XFRM states and charon"""
+
+    links = VTILink.all()
+    if not links:
+        log('No VTI interfaces present in the kernel', syslog.LOG_DEBUG)
+        return
+
+    states = xfrm_states()
+    config_tree = ConfigTreeQuery()
+
+    for link in links:
+        if force_down:
+            # In case when charon not running, taking VTI interfaces down
+            want_up, reason = False, 'force down'
+        else:
+            want_up, reason = wanted_state(link, states, vticonfig)
+
+        current = 'up' if link.is_up else 'down'
+        wanted = 'up' if want_up else 'down'
+
+        prefix = (
+            f'Interface {link.ifname} (if_id {link.if_id}): '
+            f'admin {current}, wanted {wanted} ({reason})'
+        )
+
+        if want_up == link.is_up:
+            log(f'{prefix}: no change', syslog.LOG_DEBUG)
+        else:
+            log(f'{prefix}: set admin {wanted}', syslog.LOG_NOTICE)
+            link.set_admin_state(wanted, config_tree)
+
+
+class Worker:
+    """Worker process: queue consumer and reconciler"""
+
+    def __init__(self, events: multiprocessing.Queue, parent_pid: int):
+        self.events = events
+        self.parent_pid = parent_pid
+
+        # None until first loaded
+        self.vticonfig: VTIConfig | None = None
+        self.reload_pending = True
+
+        # Deadline of the next reconcile and what set it
+        self.due = 0.0
+        self.trigger = 'startup'
+
+    def schedule(self, delay: float, why: str, force: bool = False):
+        """
+        Move the next reconcile to now + delay. Events only ever pull it
+        closer (bursts coalesce, a storm cannot postpone it); 'force' sets
+        the follow-up after a reconcile.
+        """
+
+        when = time.monotonic() + delay
+        if force or when < self.due:
+            self.due, self.trigger = when, why
+
+    def handle(self, message: tuple) -> bool:
+        """Handle one queue message, return False on stop"""
+
+        kind, name, payload = message
+        if kind == MSG_EVENT:
+            log(describe_event(name, payload))
+            self.schedule(TICK, f'event-{name}')
+
+        elif kind == MSG_CHARON:
+            log(f'Charon {name}')
+            self.schedule(TICK, f'charon-{name}')
+
+        elif kind == MSG_RELOAD:
+            log('Config reload requested')
+            self.reload_pending = True
+
+        return kind != MSG_STOP
+
+    def receive(self) -> bool:
+        """
+        Wait for messages until the next reconcile is due (at most TICK),
+        then drain everything queued. Return False on stop.
+        """
+
+        # Calculate the timeout duration for queue. It is the minimum of TICK and the remaining
+        # time until the next reconcile (due). If the due time has already passed,
+        # we ensure that the timeout is not negative by taking the maximum with '0.0'.
+        timeout = min(TICK, max(0.0, self.due - time.monotonic()))
+
+        try:
+            message = self.events.get(timeout=timeout)
+            while self.handle(message):
+                message = self.events.get_nowait()
+        except queue.Empty:
+            return True
+
+        return False
+
+    def is_due(self) -> bool:
+        if time.monotonic() >= self.due:
+            return True
+
+        if self.reload_pending and not commit_in_progress2():
+            self.trigger = 'config-reload'
+            return True
+
+        return False
+
+    def sync(self):
+        """One reconcile pass, deferring anything that may race a commit"""
+
+        log(f'Reconcile triggered by: {self.trigger}')
+        deferred = False
+
+        try:
+            committing = commit_in_progress2()
+            if committing:
+                log('Commit in progress: config reload and admin up/down are deferred')
+                deferred = True
+            else:
+                if self.reload_pending:
+                    self.vticonfig = VTIConfig.load()
+                    self.reload_pending = False
+
+                reconcile(self.vticonfig)
+        except Exception as e:
+            log(
+                f'Reconcile failed, retry in {RETRY}s: {e!r}',
+                syslog.LOG_WARNING,
+                trace=True,
+            )
+            self.schedule(RETRY, 'retry', force=True)
+            return
+
+        # A commit in progress must not wait for the next resync
+        if deferred:
+            self.schedule(TICK, 'deferred-up-down', force=True)
+        else:
+            self.schedule(RESYNC, 'resync', force=True)
+
+    def final_pass(self):
+        """
+        If charon is gone (IPsec deleted) no SA can exist, so every VTI goes
+        down. With charon still running (plain restart of this service) live
+        tunnels are left alone.
+        """
+
+        if is_systemd_service_running('strongswan.service'):
+            log('Final pass: charon still running, VTI interfaces left untouched')
+            return
+
+        log('Final pass: charon not running, taking VTI interfaces down')
+        try:
+            if self.vticonfig:
+                reconcile(self.vticonfig, force_down=True)
+        except Exception as e:
+            log(f'Final pass failed: {e!r}', syslog.LOG_WARNING, trace=True)
+
+    def run(self):
+        while os.getppid() == self.parent_pid:
+            if not self.receive():
+                break
+
+            if self.is_due():
+                self.sync()
+        else:
+            log('Main process is gone', syslog.LOG_WARNING)
+
+        self.final_pass()
+
+
+def worker_main(events: multiprocessing.Queue, parent_pid: int):
+    # Lifetime is driven by the main process via MSG_STOP only: a SIGTERM sent
+    # to the whole service cgroup must not cut the final pass short
+    for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(signum, signal.SIG_IGN)
+
+    syslog.openlog(f'{SYSLOG_IDENT}-worker', syslog.LOG_PID, syslog.LOG_DAEMON)
+
+    worker = Worker(events, parent_pid)
+    worker.run()
+
+
+class VTIUpdownDaemon:
+    """VICI listener and queue producer for worker"""
+
+    def __init__(self):
+        self.stop_requested = False
+        self.reload_requested = False
+
+        # Last announced charon availability
+        self.charon_up: bool | None = None
+
+        self.events = None
+        self.worker = None
+
+        self.listener = vici.EventListener()
+        self.listener.on_timeout()(self.on_tick)
+        self.listener.on_events(EVENTS)(self.on_event)
+
+    def on_sighup(self, signum, frame):
+        log('SIGHUP received: config reload requested')
+        self.reload_requested = True
+
+    def on_sigterm(self, signum, frame):
+        log('SIGTERM received: stopping')
+        self.stop_requested = True
+
+    def start_worker(self):
+        self.events = multiprocessing.Queue()
+
+        self.worker = multiprocessing.Process(
+            target=worker_main,
+            args=(self.events, os.getpid()),
+            name=f'{SYSLOG_IDENT}-worker',
+            daemon=True,
+        )
+
+        self.worker.start()
+        log(f'Worker process started: PID {self.worker.pid}')
+
+    def send(self, kind: str, name=None, payload=None):
+        self.events.put((kind, name, payload))
+
+    def keepalive(self):
+        """Restart a dead worker, forward a pending reload request"""
+
+        if not self.worker.is_alive():
+            log(
+                f'Worker exited unexpectedly (code {self.worker.exitcode}), restarting',
+                syslog.LOG_WARNING,
+            )
+            self.events.close()
+
+            # A new worker loads config and reconciles at once
+            self.start_worker()
+
+        if self.reload_requested:
+            self.reload_requested = False
+            self.send(MSG_RELOAD)
+
+    def send_charon_state(self, up: bool, why: str):
+        """Announce a change of charon availability, once per change"""
+
+        if self.charon_up != up:
+            self.charon_up = up
+            self.send(MSG_CHARON, why)
+
+    def on_tick(self):
+        self.keepalive()
+
+        if self.stop_requested:
+            raise vici.StopListening()
+
+    def on_event(self, name, message):
+        self.send(MSG_EVENT, _str(name), message)
+        # 'on_timeout' only fires after TICK without any event, so check here
+        # too: an event storm must not delay a stop or a reload request
+        self.on_tick()
+
+    def run(self):
+        self.start_worker()
+
+        while not self.stop_requested:
+            self.keepalive()
+
+            sock = vici_socket()
+            if sock is None:
+                self.send_charon_state(False, 'not-running')
+                time.sleep(RETRY)
+                continue
+
+            # Also covers events missed while disconnected
+            self.send_charon_state(True, 'connected')
+            self.listener.set_session(vici.Session(sock))
+            try:
+                # True on StopListening, False once charon closed the session
+                stopped = self.listener.listen(TICK)
+                if stopped:
+                    break
+                else:
+                    log('Lost connection to charon', syslog.LOG_WARNING)
+            except Exception as e:
+                log(f'Event listening failed: {e!r}', syslog.LOG_WARNING, trace=True)
+            finally:
+                sock.close()
+
+            self.send_charon_state(False, 'lost')
+            if not self.stop_requested:
+                time.sleep(RETRY)
+
+        self.stop()
+
+    def stop(self):
+        log('Stopping worker')
+        self.send(MSG_STOP)
+        self.worker.join(STOP_TIMEOUT)
+
+        if self.worker.is_alive():
+            log('Worker did not stop in time, terminating', syslog.LOG_WARNING)
+            self.worker.kill()
+            self.worker.join()
+            # No worker will read the unsent messages; do not wait for the feeder at exit
+            self.events.cancel_join_thread()
+
+
+def main():
+    syslog.openlog(SYSLOG_IDENT, syslog.LOG_PID, syslog.LOG_DAEMON)
+    log(
+        f'Started: socket {VICI_SOCKET}, events {EVENTS}, tick {TICK}s, '
+        f'resync {RESYNC}s, retry {RETRY}s'
+    )
+
+    daemon = VTIUpdownDaemon()
+    signal.signal(signal.SIGHUP, daemon.on_sighup)
+    signal.signal(signal.SIGTERM, daemon.on_sigterm)
+
+    daemon.run()
+    log('Stopped')
+
+
+if __name__ == '__main__':
+    main()
