@@ -19,6 +19,7 @@ from vyos import ConfigError
 from vyos.config import Config
 from vyos.configdict import get_interface_dict
 from vyos.configdep import called_as_dependent
+from vyos.configverify import verify_vrrp_vmac_not_on_vpp
 from vyos.configdep import set_dependents, call_dependents
 from vyos.configverify import verify_mtu_ipv6
 from vyos.utils.process import is_systemd_service_active
@@ -35,6 +36,7 @@ from vyos.vpp import status as vpp_status
 from vyos.vpp.interface_rollback import rollback
 from vyos.vpp.interface_rollback import running_config
 from vyos.vpp.state_check.interfaces import check_interfaces
+from vyos.vpp.utils import get_active_vrrp_groups
 
 
 def _interface_config(conf) -> dict:
@@ -49,6 +51,9 @@ def _interface_config(conf) -> dict:
     if not conf.exists(['vpp']) and not conf.exists(base):
         config['remove_vpp'] = True
         return config
+
+    # T9521: the virtual MAC address of a VRRP group is not known to VPP
+    config['vrrp_groups'] = get_active_vrrp_groups(conf)
 
     # list of all Ethernet interfaces with vifs
     config['vpp_ether_vif_ifaces'] = cli_ethernet_with_vifs_ifaces(conf)
@@ -145,6 +150,8 @@ def verify(config):
     if 'deleted' in config:
         verify_vpp_remove_interface(config['ifname'], config['vpp'])
         return None
+
+    verify_vrrp_vmac_not_on_vpp(config['vrrp_groups'], [config['ifname']])
 
     if not is_systemd_service_active('vpp.service'):
         raise ConfigError(
