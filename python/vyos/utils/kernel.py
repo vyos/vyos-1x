@@ -399,7 +399,15 @@ def kexec_reload(cmdline: str) -> None:
         ]
     )
     os.sync()
-    cmdl(['systemctl', 'kexec'])
+    try:
+        cmdl(['systemctl', 'kexec'])
+    except OSError:
+        # do not leave the image loaded for a later reboot
+        try:
+            cmdl(['kexec', '--unload'])
+        except OSError:
+            pass
+        raise
 
 
 def get_kernel_cmdline_options(options: dict, kdump_enabled: bool) -> list:

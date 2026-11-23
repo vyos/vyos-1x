@@ -211,6 +211,21 @@ class TestVyOSUtilsKernel(unittest.TestCase):
             ],
         )
 
+    @patch('vyos.utils.process.cmdl', side_effect=OSError(255, 'kexec --load'))
+    def test_kexec_reload_load_fails(self, cmdl):
+        # the error reaches the caller and no reboot is attempted
+        with self.assertRaises(OSError):
+            kexec_reload('panic=60')
+        cmdl.assert_called_once()
+
+    @patch('vyos.utils.kernel.os.sync')
+    @patch('vyos.utils.process.cmdl', side_effect=[None, OSError(1, 'kexec'), None])
+    def test_kexec_reload_reboot_fails(self, cmdl, sync):
+        # the loaded image is unloaded and the error reaches the caller
+        with self.assertRaises(OSError):
+            kexec_reload('panic=60')
+        self.assertEqual(cmdl.call_args_list[-1], call(['kexec', '--unload']))
+
 
 if __name__ == '__main__':
     unittest.main()
