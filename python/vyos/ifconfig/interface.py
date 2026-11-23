@@ -103,18 +103,32 @@ def _qos_pairs(mapping: str, ingress: bool) -> set[tuple[int, int]] | None:
     return {(src, dst) for src, dst in pairs.items() if dst}
 
 
-def vlan_qos_changed(vif_ifname: str, vif_config: dict) -> bool:
-    """The QoS mappings of the VLAN interface in the kernel differ from the
-    configuration, the update creates the VLAN interface again then. The
-    mappings are only set when the VLAN interface is created, a mapping that
-    is added or removed in the configuration needs a new VLAN interface"""
+def vlan_qos_updates(vif_ifname: str, vif_config: dict) -> list[str]:
+    """ip link arguments that bring the QoS mappings of a running VLAN
+    interface in line with the configuration. A mapping is changed or added
+    with its new pair, one that is no longer configured is set to 0, which the
+    kernel lists as not set. The interface keeps its ifindex, so interfaces
+    that use it as source (tunnel, vxlan, ...) are not touched. A mapping that
+    is not valid is left alone"""
     cur_cfg = get_interface_config(vif_ifname)
-    for qos in ['ingress_qos', 'egress_qos']:
+    args = []
+    for qos, key in [
+        ('ingress_qos', 'ingress-qos-map'),
+        ('egress_qos', 'egress-qos-map'),
+    ]:
         listed = dict_search(f'linkinfo.info_data.{qos}', cur_cfg) or []
         kernel = {(item['from'], item['to']) for item in listed}
-        if kernel != _qos_pairs(vif_config.get(qos, ''), qos == 'ingress_qos'):
-            return True
-    return False
+        wanted = _qos_pairs(vif_config.get(qos, ''), qos == 'ingress_qos')
+        if wanted is None:
+            continue
+        changes = [f'{src}:{dst}' for src, dst in sorted(wanted - kernel)]
+        changes += [
+            f'{src}:0'
+            for src in sorted({src for src, _ in kernel} - {src for src, _ in wanted})
+        ]
+        if changes:
+            args += [key] + changes
+    return args
 
 
 class Interface(Control):
@@ -2314,12 +2328,17 @@ class Interface(Control):
                 # The split array is spliced according to the fixed format
                 tmp['ingress_qos'] = sep.join(ingress_qos_array)
 
-            # Since setting the QoS control parameters in the later stage will
-            # not completely delete the old settings,
-            # we still need to delete the VLAN encapsulation interface in order to
-            # ensure that the changed settings are effective.
-            if self.exists(vif_ifname) and vlan_qos_changed(vif_ifname, tmp):
-                VLANIf(vif_ifname).remove()
+            # The QoS mappings are set when the VLAN interface is created, on a
+            # running one they are changed in place. Creating it again would
+            # give it a new ifindex and break the interfaces that use it as
+            # source (tunnel, vxlan, ...)
+            if self.exists(vif_ifname):
+                qos_args = vlan_qos_updates(vif_ifname, tmp)
+                if qos_args:
+                    self._cmdl(
+                        ['ip', 'link', 'set', 'dev', vif_ifname, 'type', 'vlan']
+                        + qos_args
+                    )
 
             vlan = VLANIf(vif_ifname, **tmp)
             vlan.update(vif_config)
