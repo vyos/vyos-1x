@@ -28,6 +28,7 @@ from secrets import SystemRandom
 from shutil import rmtree
 
 from vyos.base import DeprecationWarning
+from vyos.base import Warning
 from vyos.config import Config
 from vyos.configdict import get_interface_dict
 from vyos.configdict import is_node_changed
@@ -351,6 +352,9 @@ def verify_dco(openvpn):
     if 'use_lzo_compression' in openvpn:
         raise ConfigError('DCO is incompatible with "use-lzo-compression"')
 
+    if 'bind_vrf' in openvpn and openvpn['protocol'] == 'udp':
+        raise ConfigError('DCO over UDP is incompatible with "bind-vrf"')
+
     ciphers = dict_search('encryption.data_ciphers', openvpn) or []
     fallback = dict_search('encryption.data_ciphers_fallback', openvpn)
     if fallback:
@@ -381,6 +385,10 @@ def verify_dco(openvpn):
         keyword = tmp[0].lstrip('-')
         if keyword in dco_incompatible_options:
             raise ConfigError(f'DCO is incompatible with "openvpn-option {keyword}"')
+        if keyword == 'bind-dev' and openvpn['protocol'] == 'udp':
+            Warning(
+                'DCO over UDP does not send data packets via "openvpn-option bind-dev"'
+            )
         if keyword in conditional_options:
             keep = conditional_options[keyword]
             if tmp[1:] != [keep]:

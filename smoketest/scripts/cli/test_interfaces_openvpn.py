@@ -1743,6 +1743,30 @@ class TestInterfacesOpenVPN(VyOSUnitTestSHIM.TestCase):
         self.cli_set(path + ['bind-vrf', vrf_name])
         self.cli_commit()
 
+    def test_openvpn_site2site_bind_vrf_dco(self):
+        interface = 'vtun41'
+        path = base_path + [interface]
+
+        self.cli_set(path + ['mode', 'site-to-site'])
+        self.cli_set(path + ['local-address', '192.0.41.1'])
+        self.cli_set(path + ['remote-address', '172.16.41.1'])
+        self.cli_set(path + ['remote-host', '198.51.100.41'])
+        self.cli_set(path + ['tls', 'ca-certificate', 'ovpn_test'])
+        self.cli_set(path + ['tls', 'certificate', 'ovpn_test'])
+        self.cli_set(path + ['tls', 'role', 'active'])
+        self.cli_set(path + ['encryption', 'data-ciphers-fallback', 'aes256gcm'])
+        self.cli_set(path + ['offload', 'dco'])
+        self.cli_set(path + ['bind-vrf', vrf_name])
+
+        with self.assertRaisesRegex(
+            ConfigSessionError, r'DCO over UDP\s+is\s+incompatible'
+        ):
+            self.cli_commit()
+
+        self.cli_set(path + ['protocol', 'tcp-passive'])
+        self.cli_set(path + ['tls', 'role', 'passive'])
+        self.cli_commit()
+
     def test_openvpn_site2site_interfaces_tun(self):
         # Create two OpenVPN site-to-site interfaces
 
