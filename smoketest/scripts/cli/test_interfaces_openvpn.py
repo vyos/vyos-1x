@@ -1743,6 +1743,25 @@ class TestInterfacesOpenVPN(VyOSUnitTestSHIM.TestCase):
         self.cli_set(path + ['bind-vrf', vrf_name])
         self.cli_commit()
 
+        # local-host is an address in the VRF
+        local_host = '198.51.100.140'
+        dummy = ['interfaces', 'dummy', 'dum40']
+        self.cli_set(dummy + ['address', f'{local_host}/32'])
+        self.cli_set(dummy + ['vrf', vrf_name])
+        self.addCleanup(self.cli_commit)
+        self.addCleanup(self.cli_delete, dummy)
+        self.cli_set(path + ['local-host', local_host])
+        tmp = read_file('/proc/sys/net/ipv4/ip_nonlocal_bind')
+        self.addCleanup(
+            cmdl, ['sudo', 'sysctl', '-w', f'net.ipv4.ip_nonlocal_bind={tmp}']
+        )
+        cmdl(['sudo', 'sysctl', '-w', 'net.ipv4.ip_nonlocal_bind=0'])
+        self.cli_commit()
+
+        self.assertEqual(read_file('/proc/sys/net/ipv4/ip_nonlocal_bind'), '0')
+        socket = f'{local_host}%{vrf_name}:{port}'
+        self.assertIn(socket, wait_for_socket(port, socket))
+
     def test_openvpn_site2site_bind_vrf_dco(self):
         interface = 'vtun41'
         path = base_path + [interface]
