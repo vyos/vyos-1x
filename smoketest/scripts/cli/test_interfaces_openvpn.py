@@ -1743,6 +1743,11 @@ class TestInterfacesOpenVPN(VyOSUnitTestSHIM.TestCase):
         self.cli_set(path + ['bind-vrf', vrf_name])
         self.cli_commit()
 
+        self.cli_delete(['vrf', 'name', vrf_name])
+        with self.assertRaisesRegex(ConfigSessionError, f'bind-vrf of {interface}'):
+            self.cli_commit()
+        self.cli_discard()
+
         # local-host is an address in the VRF
         local_host = '198.51.100.140'
         dummy = ['interfaces', 'dummy', 'dum40']
