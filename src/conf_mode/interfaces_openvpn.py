@@ -199,6 +199,10 @@ def get_config(config=None):
 
     if is_node_changed(conf, base + [ifname, 'openvpn-option']):
         openvpn.update({'restart_required': {}})
+    # OpenVPN ignores SIGHUP during a restart pause, which is where an
+    # unreachable transport keeps it
+    if is_node_changed(conf, base + [ifname, 'bind-vrf']):
+        openvpn.update({'restart_required': {}})
     # the offload, the operating mode and the device type all decide what kind
     # of interface the data path needs, which can only change on a restart.
     # OpenVPN also applies "tun-mtu" only when it brings the interface up.
@@ -396,6 +400,22 @@ def verify_shared_secret(pki: dict, interface: str, path: list, name: str):
         raise ConfigError(
             f'Invalid "{path_str}" value "{name}" on OpenVPN interface {interface}'
         )
+
+
+def verify_bind_vrf(openvpn):
+    vrf = openvpn.get('bind_vrf')
+    if not vrf:
+        return
+
+    if not interface_exists(vrf):
+        raise ConfigError(f'VRF "{vrf}" does not exist!')
+
+    for option in dict_search('openvpn_option', openvpn) or []:
+        tmp = option.split()
+        if tmp and tmp[0].lstrip('-') == 'bind-dev':
+            raise ConfigError(
+                'Cannot use "bind-vrf" together with "openvpn-option bind-dev"'
+            )
 
 
 def verify_openvpn_mtu(openvpn):
@@ -912,6 +932,7 @@ def verify(openvpn):
             raise ConfigError('Username for authentication is missing')
 
     verify_vrf(openvpn)
+    verify_bind_vrf(openvpn)
     verify_bond_bridge_member(openvpn)
     verify_mirror_redirect(openvpn)
 
