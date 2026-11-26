@@ -28,7 +28,9 @@ from vyos.template import get_default_port
 from vyos.utils.process import call
 from vyos.utils.process import process_named_running
 from vyos.utils.file import read_file
+from vyos.utils.misc import wait_for
 from vyos.utils.network import check_port_availability
+from vyos.utils.network import is_addr_assigned
 from vyos.utils.network import is_ipv6_link_local
 from vyos.utils.system import sysctl_read
 
@@ -43,9 +45,10 @@ haproxy_backend_name = 'bk-01'
 
 
 @contextmanager
-def allocate_port(port, address):
+def allocate_port(port, address, vrf=None):
     """Keep TCP address:port busy with nc while the block runs"""
-    call(f'sudo nc -lk -s {address} -p {port} &')
+    vrf_exec = f'ip vrf exec {vrf} ' if vrf else ''
+    call(f'sudo {vrf_exec}nc -lk -s {address} -p {port} &')
     try:
         yield
     finally:
@@ -902,9 +905,16 @@ class TestLoadBalancingReverseProxy(VyOSUnitTestSHIM.TestCase):
         # address on the backup router without ip_nonlocal_bind)
         addr_listen = '192.0.2.15'  # not assigned to any interface
         listen_path = base_path + ['service', haproxy_service_name, 'listen-address']
+        vrrp_path = ['high-availability', 'vrrp', 'group', 'haproxy-smoke']
+        vrf = 'haproxy-smoke'
+        vrf_other = 'haproxy-other'
+        vif = '443'
 
         # With ip_nonlocal_bind=1 the address is allowed - switch it off
         nonlocal_bind = sysctl_read(['net', 'ipv4', 'ip_nonlocal_bind'])
+        self.addCleanup(
+            call, f'sudo sysctl -wq net.ipv4.ip_nonlocal_bind={nonlocal_bind}'
+        )
         call('sudo sysctl -wq net.ipv4.ip_nonlocal_bind=0')
 
         # The address does not exist - commit must fail
@@ -913,11 +923,112 @@ class TestLoadBalancingReverseProxy(VyOSUnitTestSHIM.TestCase):
         with self.assertRaises(ConfigSessionError):
             self.cli_commit()
 
-        # Restore the previous ip_nonlocal_bind value
-        call(f'sudo sysctl -wq net.ipv4.ip_nonlocal_bind={nonlocal_bind}')
+        # Remove VRRP and the VRFs also when this test fails, later tests
+        # must not inherit them. HAProxy goes too, it refers to both.
+        def remove_vrrp_vrf():
+            self.cli_delete(base_path)
+            self.cli_delete(['high-availability'])
+            self.cli_delete(['interfaces', 'ethernet', proxy_interface, 'vif', vif])
+            self.cli_delete(['vrf', 'name', vrf])
+            self.cli_delete(['vrf', 'name', vrf_other])
+            self.cli_commit()
+
+        self.addCleanup(remove_vrrp_vrf)
+
+        # Make the address a VRRP virtual address - keepalived adds it later
+        # (on boot, or when this router becomes master)
+        # Commit should pass
+        self.cli_set(vrrp_path + ['interface', proxy_interface])
+        self.cli_set(vrrp_path + ['vrid', '43'])
+        self.cli_set(vrrp_path + ['address', f'{addr_listen}/24'])
+        self.cli_commit()
+
+        # Stop keepalived, so the virtual address is surely not assigned,
+        # like on boot or on a backup router
+        # Commit should pass
+        self.assertEqual(call('sudo systemctl stop keepalived'), 0)
+        self.assertTrue(
+            wait_for(lambda: not is_addr_assigned(addr_listen), interval=0.2, timeout=5)
+        )
+        self.cli_set(
+            base_path + ['service', haproxy_service_name, 'description', 'vip-test']
+        )
+        self.cli_commit()
+
+        # Another service holds the port on any address, HAProxy cannot bind
+        # it once the virtual address is added
+        # Commit should fail
+        busy_port = '2299'
+        with allocate_port(busy_port, address='0.0.0.0'):
+            self.assert_port_availability(False, port=busy_port)
+            self.cli_set(
+                base_path + ['service', haproxy_service_name, 'port', busy_port]
+            )
+            with self.assertRaises(ConfigSessionError):
+                self.cli_commit()
+
+        # Another service holds the port only on another address, it does
+        # not block the virtual address
+        # Commit should pass
+        with allocate_port(busy_port, address='127.0.0.1'):
+            self.assert_port_availability(False, address='127.0.0.1', port=busy_port)
+            self.cli_commit()
+
+        # HAProxy runs in a VRF, the virtual address is added in the default
+        # VRF - HAProxy cannot bind it there
+        # Commit should fail
+        self.cli_set(['vrf', 'name', vrf, 'table', '4433'])
+        self.cli_set(['vrf', 'name', vrf_other, 'table', '4434'])
+        self.cli_commit()
+        self.cli_set(base_path + ['vrf', vrf])
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+        self.cli_delete(base_path + ['vrf'])
+
+        # Move HAProxy into the VRF and the virtual address to a VLAN in it,
+        # and stop keepalived again after its restart
+        self.cli_set(['interfaces', 'ethernet', proxy_interface, 'vif', vif, 'vrf', vrf])
+        self.cli_set(vrrp_path + ['interface', f'{proxy_interface}.{vif}'])
+        self.cli_set(base_path + ['vrf', vrf])
+        self.cli_commit()
+        self.assertEqual(call('sudo systemctl stop keepalived'), 0)
+        self.assertTrue(
+            wait_for(
+                lambda: not is_addr_assigned(addr_listen, include_vrf=True),
+                interval=0.2,
+                timeout=5,
+            )
+        )
+
+        # HAProxy runs in a VRF, another service holds the port on any address
+        # in another VRF - it does not block the virtual address
+        # Commit should pass
+        with allocate_port(busy_port, address='0.0.0.0', vrf=vrf_other):
+            self.assert_port_availability(False, port=busy_port, vrf=vrf_other)
+            self.cli_set(
+                base_path + ['service', haproxy_service_name, 'description', 'vip-vrf-other']
+            )
+            self.cli_commit()
+
+        # The same service in the HAProxy VRF blocks it
+        # Commit should fail
+        with allocate_port(busy_port, address='0.0.0.0', vrf=vrf):
+            self.assert_port_availability(False, port=busy_port, vrf=vrf)
+            self.cli_set(
+                base_path + ['service', haproxy_service_name, 'description', 'vip-vrf']
+            )
+            with self.assertRaises(ConfigSessionError):
+                self.cli_commit()
+        self.cli_delete(base_path + ['vrf'])
+        self.cli_set(
+            base_path + ['service', haproxy_service_name, 'port', haproxy_service_port]
+        )
+        call('sudo systemctl start keepalived')
 
         # tearDown() expects HAProxy running - listen on any address
         self.cli_delete(listen_path)
+        self.cli_delete(['high-availability'])
+        self.cli_delete(['interfaces', 'ethernet', proxy_interface, 'vif', vif])
         self.cli_commit()
 
     def test_reverse_proxy_listen_address_vrf(self):
@@ -993,6 +1104,16 @@ class TestLoadBalancingReverseProxy(VyOSUnitTestSHIM.TestCase):
         with self.assertRaises(ConfigSessionError):
             self.cli_commit()
 
+        # A prefix length is refused, with and without interface
+        self.cli_delete(listen_path)
+        self.cli_set(listen_path + [f'{link_local[0]}/64%{dummy}'])
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+        self.cli_delete(listen_path)
+        self.cli_set(listen_path + [f'{link_local[0]}/64'])
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+
         # A shell command after "%" must be refused and never run
         inject_file = '/tmp/haproxy-smoke-inject'
         self.cli_delete(listen_path)
@@ -1023,13 +1144,16 @@ class TestLoadBalancingReverseProxy(VyOSUnitTestSHIM.TestCase):
         # address detection). Adding it together with the listen-address, as
         # on boot, must still commit.
         addr_listen = '2001:db8::15'
+        # The same address, not written in canonical form
+        addr_listen_spelling = '2001:DB8:0::15'
 
         self.cli_set(
             ['interfaces', 'ethernet', proxy_interface, 'address', f'{addr_listen}/64']
         )
         self.base_config()
         self.cli_set(
-            base_path + ['service', haproxy_service_name, 'listen-address', addr_listen]
+            base_path
+            + ['service', haproxy_service_name, 'listen-address', addr_listen_spelling]
         )
         self.cli_commit()
 

@@ -14,6 +14,8 @@
 
 import os
 
+from ipaddress import ip_address
+from ipaddress import ip_interface
 from sys import exit
 from shutil import rmtree
 from netifaces import interfaces  # pylint: disable = no-name-in-module
@@ -32,6 +34,8 @@ from vyos.utils.network import is_addr_assigned
 from vyos.utils.network import is_intf_addr_assigned
 from vyos.utils.network import is_ipv6_link_local
 from vyos.utils.network import get_interfaces_by_ip
+from vyos.utils.network import get_interface_config
+from vyos.utils.network import get_interface_vrf
 from vyos.utils.network import is_ipv6_tentative
 from vyos.utils.misc import wait_for
 from vyos.pki import find_chain
@@ -70,7 +74,61 @@ def get_config(config=None):
     if is_node_changed(conf, base + ['vrf']):
         lb.update({'restart_required': {}})
 
+    # Virtual addresses of enabled VRRP groups. keepalived adds them later (on
+    # boot, or when this router becomes master), so they are allowed as
+    # listen-address even if not assigned yet
+    vrrp_addresses = {}
+    ha = conf.get_config_dict(
+        ['high-availability'],
+        key_mangling=('-', '_'),
+        get_first_key=True,
+        no_tag_node_value_mangle=True,
+    )
+    if 'disable' not in ha:
+        for group_config in (dict_search('vrrp.group', ha) or {}).values():
+            if 'disable' in group_config:
+                continue
+            for node in ['address', 'excluded_address']:
+                for vip, vip_config in group_config.get(node, {}).items():
+                    # keepalived adds the address to this interface
+                    vip_interface = (vip_config or {}).get(
+                        'interface', group_config.get('interface')
+                    )
+                    vrrp_addresses.setdefault(str(ip_interface(vip).ip), []).append(
+                        vip_interface
+                    )
+    if vrrp_addresses:
+        lb['vrrp_address'] = vrrp_addresses
+
     return lb
+
+
+def is_port_free_on_address(address, port, vrf=None):
+    """Try to bind TCP "address:port" in "vrf" - the kernel decides if another
+    socket blocks it. The address does not have to be assigned yet."""
+    import socket
+
+    family = socket.AF_INET6 if is_ipv6(address) else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        # Allow binding an address that is not on the router yet
+        sock.setsockopt(socket.IPPROTO_IP, getattr(socket, 'IP_FREEBIND', 15), 1)
+        if vrf:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, vrf.encode())
+        try:
+            sock.bind((address, port))
+        except OSError:
+            return False
+    return True
+
+
+def get_vip_interface_vrf(ifname):
+    """VRF a VRRP virtual address on "ifname" is added in"""
+    tmp = get_interface_config(ifname)
+    # A VRF device belongs to the VRF it defines
+    if dict_search('linkinfo.info_kind', tmp) == 'vrf':
+        return ifname
+    return get_interface_vrf(tmp)
 
 
 def verify(lb):
@@ -95,6 +153,15 @@ def verify(lb):
             for listen_address in listen_addresses:
                 # Split "fe80::1%eth0" into address and interface
                 address, _, interface = listen_address.partition('%')
+                # Use the canonical form, e.g. "FD43:1::1" -> "fd43:1::1", as
+                # some checks below compare the address as text
+                try:
+                    address = str(ip_address(address))
+                except ValueError:
+                    raise ConfigError(
+                        f'listen-address "{listen_address}" must be an address '
+                        'without a prefix length!'
+                    )
                 if interface:
                     # Must be an existing interface name
                     if interface not in interfaces():
@@ -116,6 +183,29 @@ def verify(lb):
                     bind_vrf = vrf
 
                 if not assigned:
+                    # A VRRP virtual address is added later by keepalived.
+                    # Check that nothing else blocks it once it is there
+                    if not interface and address in lb.get('vrrp_address', {}):
+                        # HAProxy can only bind it if keepalived adds it in
+                        # the HAProxy VRF
+                        if not any(
+                            vip_interface in interfaces()
+                            and get_vip_interface_vrf(vip_interface) == (vrf or 'default')
+                            for vip_interface in lb['vrrp_address'][address]
+                        ):
+                            raise ConfigError(
+                                f'listen-address "{listen_address}" is a VRRP address '
+                                'on an interface outside the HAProxy VRF!'
+                            )
+                        if not is_port_free_on_address(
+                            address, listen_port, vrf
+                        ) and not is_listen_port_bind_service(
+                            listen_port, 'haproxy', address=address
+                        ):
+                            raise ConfigError(
+                                f'TCP port "{listen_port}" is used by another service'
+                            )
+                        continue
                     raise ConfigError(
                         f'listen-address "{listen_address}" not assigned on any interface!'
                     )
