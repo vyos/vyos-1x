@@ -26,6 +26,7 @@ from vyos.configdict import is_node_changed
 from vyos.configverify import verify_pki_certificate
 from vyos.configverify import verify_pki_ca_certificate
 from vyos.configverify import verify_vrf
+from vyos.utils.boot import boot_configuration_complete
 from vyos.utils.dict import dict_search
 from vyos.utils.process import call
 from vyos.utils.network import check_port_availability
@@ -183,6 +184,10 @@ def verify(lb):
                     bind_vrf = vrf
 
                 if not assigned:
+                    # On boot the address may come later (DHCP lease, VRRP
+                    # master), so do not drop the whole config
+                    if not boot_configuration_complete():
+                        continue
                     # A VRRP virtual address is added later by keepalived.
                     # Check that nothing else blocks it once it is there
                     if not interface and address in lb.get('vrrp_address', {}):
@@ -224,6 +229,10 @@ def verify(lb):
                         interval=0.2,
                         timeout=5,
                     ):
+                        # On boot DAD may take longer (e.g. link still down),
+                        # do not drop the whole config
+                        if not boot_configuration_complete():
+                            continue
                         raise ConfigError(
                             f'listen-address "{listen_address}" is not usable, IPv6 '
                             'duplicate address detection did not finish or failed!'
