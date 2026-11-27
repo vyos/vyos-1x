@@ -493,7 +493,12 @@ def is_listen_port_bind_service(port: int, service: str, address: str = None) ->
         if port == pid_port and service == pid_name:
             if not has_address:
                 return True
-            if addr.ip in ('::', '0.0.0.0') or address == addr.ip:
+            # An IPv4 wildcard does not cover IPv6 addresses
+            if (
+                address == addr.ip
+                or addr.ip == '::'
+                or (addr.ip == '0.0.0.0' and ip_address(address).version == 4)
+            ):
                 return True
 
     return False

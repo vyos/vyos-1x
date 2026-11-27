@@ -26,6 +26,7 @@ from vyos.configsession import ConfigSessionError
 from vyos.ifconfig import Interface
 from vyos.template import get_default_port
 from vyos.utils.process import call
+from vyos.utils.process import cmdl
 from vyos.utils.process import process_named_running
 from vyos.utils.file import read_file
 from vyos.utils.misc import wait_for
@@ -895,9 +896,24 @@ class TestLoadBalancingReverseProxy(VyOSUnitTestSHIM.TestCase):
         # Remove the specific listen-address
         self.cli_delete(svc_laddr_base)
         self.cli_commit()
+        # HAProxy reloads - wait until the old worker released addr_v6
+        self.assertTrue(
+            wait_for(
+                lambda: f'[{addr_v6}]:{haproxy_service_port} '
+                not in cmdl(['ss', '-Hltn', f'sport = :{haproxy_service_port}']),
+                interval=0.5,
+                timeout=10,
+            )
+        )
 
         # Check port availability without address (default to 'any'), must yield false
         self.assert_port_availability(False)
+        # Check port availability on addr_v4, must yield false - only the
+        # wildcard listener covers it, not one left on addr_v6
+        self.assert_port_availability(False, address=addr_v4)
+        # Check port availability on addr_v6, must yield false - the
+        # wildcard listener is dual-stack, not IPv4 only
+        self.assert_port_availability(False, address=addr_v6)
 
     def test_reverse_proxy_listen_address_not_assigned(self):
         # HAProxy fails its whole configuration when it cannot bind one
@@ -917,8 +933,39 @@ class TestLoadBalancingReverseProxy(VyOSUnitTestSHIM.TestCase):
         )
         call('sudo sysctl -wq net.ipv4.ip_nonlocal_bind=0')
 
-        # The address does not exist - commit must fail
+        # A wildcard address is on no interface, but needs none. It also
+        # replaces HAProxy's own listener on a specific address.
+        # Commit should pass
         self.base_config()
+        self.cli_set(listen_path + ['127.0.0.1'])
+        self.cli_commit()
+        self.cli_delete(listen_path)
+        self.cli_set(listen_path + ['0.0.0.0'])
+        self.cli_commit()
+        config = read_file(HAPROXY_CONF)
+        self.assertIn(f'bind 0.0.0.0:{haproxy_service_port}', config)
+        # HAProxy really listens on the wildcard, not only on 127.0.0.1
+        # psutil needs root to see HAProxy's sockets - "ss" does not
+        self.assertTrue(
+            wait_for(
+                lambda: f'0.0.0.0:{haproxy_service_port} '
+                in cmdl(['ss', '-Hltn', f'sport = :{haproxy_service_port}']),
+                interval=0.5,
+                timeout=10,
+            )
+        )
+
+        # The IPv4 wildcard does not cover IPv6 - another service on [::1]
+        # blocks HAProxy there
+        # Commit should fail
+        with allocate_port(haproxy_service_port, address='::1'):
+            self.assert_port_availability(False, address='::1')
+            self.cli_set(listen_path + ['::1'])
+            with self.assertRaises(ConfigSessionError):
+                self.cli_commit()
+        self.cli_delete(listen_path)
+
+        # The address does not exist - commit must fail
         self.cli_set(listen_path + [addr_listen])
         with self.assertRaises(ConfigSessionError):
             self.cli_commit()

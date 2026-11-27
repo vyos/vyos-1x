@@ -177,6 +177,11 @@ def verify(lb):
                         f'listen-address "{address}" is link-local and needs '
                         'an interface, e.g. "fe80::1%eth0"!'
                     )
+                elif ip_address(address).is_unspecified:
+                    # A wildcard address (0.0.0.0, ::) is on no interface,
+                    # HAProxy binds it without one
+                    assigned = True
+                    bind_vrf = vrf
                 else:
                     # Any other address must exist in the HAProxy VRF, unless
                     # binding to a non-local address is allowed
@@ -241,8 +246,12 @@ def verify(lb):
                 port_availability = check_port_availability(
                     listen_address, listen_port, 'tcp', vrf=bind_vrf
                 )
+                # A wildcard replaces any HAProxy listener on this port, like
+                # a service without listen-address
                 port_bind_service = is_listen_port_bind_service(
-                    listen_port, 'haproxy', address=address
+                    listen_port,
+                    'haproxy',
+                    address=None if ip_address(address).is_unspecified else address,
                 )
                 if not port_availability and not port_bind_service:
                     raise ConfigError(
