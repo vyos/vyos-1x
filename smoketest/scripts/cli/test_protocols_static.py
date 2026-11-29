@@ -241,6 +241,43 @@ class TestProtocolsStatic(VyOSUnitTestSHIM.TestCase):
             result, f"Expected '{needle}' in FRR config:\n{frrconfig}"
         )
 
+    def release_test_dhcp(self, interface):
+        # tearDown asserts that no FRR static route remains. Drop the DHCP
+        # default first. addCleanup runs after tearDown, so it is too late.
+        self.cli_delete(['interfaces', 'ethernet', interface, 'address'])
+        self.cli_commit()
+        while process_named_running('dhclient', cmdline=interface, timeout=10):
+            sleep(0.250)
+
+    def run_same_address_renew(self, interface, router, metric):
+        """Source the T9085 exit hook as dhclient-script would on RENEW.
+
+        QEMU user-net DHCP (slirp) grants 86400 seconds and ignores a
+        requested lease time, so T1 is twelve hours. dhclient handles
+        only SIGINT and SIGTERM. SIGUSR1 kills the client, and
+        Restart=always comes back through BOUND, which does not run
+        this hook.
+        """
+        hook_env = os.environ.copy()
+        hook_env.update(
+            {
+                'reason': 'RENEW',
+                'interface': interface,
+                'new_routers': router,
+                'old_routers': router,
+                'IF_METRIC': str(metric),
+            }
+        )
+        hook_env.pop('new_rfc3442_classless_static_routes', None)
+        hook_env.pop('VYOS_NO_DEFAULT_ROUTE', None)
+        script = (
+            'logmsg() { logger -t dhclient-script -- "$@"; }\n'
+            '. /etc/dhcp/dhclient-enter-hooks.d/03-vyos-ipwrapper\n'
+            '. /etc/dhcp/dhclient-exit-hooks.d/'
+            '04-vyos-dhcp-renew-default-route\n'
+        )
+        cmdl(['bash', '-c', script], env=hook_env)
+
     def test_01_static(self):
         self.cli_set(['vrf', 'name', 'black', 'table', '43210'])
         for route, route_config in routes.items():
@@ -1027,49 +1064,56 @@ class TestProtocolsStatic(VyOSUnitTestSHIM.TestCase):
         default_distance = default_value(
             interface_path + ['dhcp-options', 'default-route-distance']
         )
-        self.cli_set(interface_path + ['address', 'dhcp'])
-        self.cli_commit()
+        started = False
+        try:
+            self.cli_set(interface_path + ['address', 'dhcp'])
+            self.cli_commit()
+            started = True
 
-        router = self.wait_for_dhcp_router(interface)
-        route_str = (
-            f'ip route 0.0.0.0/0 {router} {interface} tag 210 {default_distance}'
-        )
-        self.assert_in_frrconfig(route_str)
+            router = self.wait_for_dhcp_router(interface)
+            route_str = (
+                f'ip route 0.0.0.0/0 {router} {interface} '
+                f'tag 210 {default_distance}'
+            )
+            self.assert_in_frrconfig(route_str)
 
-        cmdl(
-            [
-                'vtysh',
-                '-c',
-                'configure terminal',
-                '-c',
-                f'no ip route 0.0.0.0/0 {router} {interface} tag 210 {default_distance}',
-            ]
-        )
+            cmdl(
+                [
+                    'vtysh',
+                    '-c',
+                    'configure terminal',
+                    '-c',
+                    (
+                        'no ip route 0.0.0.0/0 '
+                        f'{router} {interface} tag 210 {default_distance}'
+                    ),
+                ]
+            )
 
-        def default_gone():
-            frrconfig = self.getFRRconfig()
-            if route_str in frrconfig:
-                return False
-            out = cmdl(['/usr/sbin/ip', '-4', 'route', 'show', 'default'])
-            return not (router in out and interface in out)
+            def default_gone():
+                frrconfig = self.getFRRconfig()
+                if route_str in frrconfig:
+                    return False
+                out = cmdl(['/usr/sbin/ip', '-4', 'route', 'show', 'default'])
+                return not (router in out and interface in out)
 
-        gone, _ = self.wait_for_result(default_gone, True, pause=1, timeout=30)
-        self.assertTrue(gone, 'IPv4 default still present after vtysh delete')
+            gone, _ = self.wait_for_result(default_gone, True, pause=1, timeout=30)
+            self.assertTrue(gone, 'IPv4 default still present after vtysh delete')
 
-        cmdl(['systemctl', 'kill', '-s', 'SIGUSR1', f'dhclient@{interface}.service'])
-        self.assert_in_frrconfig(route_str)
+            self.run_same_address_renew(interface, router, default_distance)
+            self.assert_in_frrconfig(route_str)
 
-        def kernel_has_default():
-            out = cmdl(['/usr/sbin/ip', '-4', 'route', 'show', 'default'])
-            return router in out and interface in out
+            def kernel_has_default():
+                out = cmdl(['/usr/sbin/ip', '-4', 'route', 'show', 'default'])
+                return router in out and interface in out
 
-        result, _ = self.wait_for_result(kernel_has_default, True, pause=1, timeout=30)
-        self.assertTrue(result, 'IPv4 default not reinstalled after RENEW (T9085)')
-
-        self.cli_delete(interface_path + ['address'])
-        self.cli_commit()
-        while process_named_running('dhclient', cmdline=interface, timeout=10):
-            sleep(0.250)
+            result, _ = self.wait_for_result(
+                kernel_has_default, True, pause=1, timeout=30
+            )
+            self.assertTrue(result, 'IPv4 default not reinstalled after RENEW (T9085)')
+        finally:
+            if started:
+                self.release_test_dhcp(interface)
 
     def test_14_dhcp_renew_reinstalls_kernel_only_loss(self):
         # T9085: FRR still has the default line and the kernel route is
@@ -1085,88 +1129,98 @@ class TestProtocolsStatic(VyOSUnitTestSHIM.TestCase):
         default_distance = default_value(
             interface_path + ['dhcp-options', 'default-route-distance']
         )
-        self.cli_set(interface_path + ['address', 'dhcp'])
-        self.cli_commit()
+        started = False
+        try:
+            self.cli_set(interface_path + ['address', 'dhcp'])
+            self.cli_commit()
+            started = True
 
-        router = self.wait_for_dhcp_router(interface)
-        route_str = (
-            f'ip route 0.0.0.0/0 {router} {interface} tag 210 {default_distance}'
-        )
-        self.assert_in_frrconfig(route_str)
+            router = self.wait_for_dhcp_router(interface)
+            route_str = (
+                f'ip route 0.0.0.0/0 {router} {interface} '
+                f'tag 210 {default_distance}'
+            )
+            self.assert_in_frrconfig(route_str)
 
-        cmdl(
-            [
-                '/usr/sbin/ip',
-                '-4',
-                'route',
-                'replace',
-                'default',
-                'via',
-                router,
-                'dev',
-                interface,
-                'proto',
-                'boot',
-                'metric',
-                '20',
-            ]
-        )
+            cmdl(
+                [
+                    '/usr/sbin/ip',
+                    '-4',
+                    'route',
+                    'replace',
+                    'default',
+                    'via',
+                    router,
+                    'dev',
+                    interface,
+                    'proto',
+                    'boot',
+                    'metric',
+                    '20',
+                ]
+            )
 
-        def boot_route_installed():
-            out = cmdl(['/usr/sbin/ip', '-4', 'route', 'show', 'default'])
-            return 'proto boot' in out and router in out and interface in out
+            def boot_route_installed():
+                # iproute2 omits the proto label for RTPROT_BOOT unless
+                # details are requested. The route is still installed.
+                out = cmdl(['/usr/sbin/ip', '-4', '-d', 'route', 'show', 'default'])
+                return 'proto boot' in out and router in out and interface in out
 
-        installed, _ = self.wait_for_result(
-            boot_route_installed, True, pause=1, timeout=10
-        )
-        self.assertTrue(
-            installed,
-            'zebra put the DHCP default back after proto boot replace',
-        )
-        self.assertIn(route_str, self.getFRRconfig())
+            installed, _ = self.wait_for_result(
+                boot_route_installed, True, pause=1, timeout=10
+            )
+            self.assertTrue(
+                installed,
+                'zebra put the DHCP default back after proto boot replace',
+            )
+            self.assertIn(route_str, self.getFRRconfig())
 
-        cmdl(
-            [
-                '/usr/sbin/ip',
-                '-4',
-                'route',
-                'del',
-                'default',
-                'via',
-                router,
-                'dev',
-                interface,
-                'proto',
-                'boot',
-            ]
-        )
+            cmdl(
+                [
+                    '/usr/sbin/ip',
+                    '-4',
+                    'route',
+                    'del',
+                    'default',
+                    'via',
+                    router,
+                    'dev',
+                    interface,
+                    'proto',
+                    'boot',
+                ]
+            )
 
-        def kernel_gone_frr_kept():
-            if route_str not in self.getFRRconfig():
-                return False
-            out = cmdl(['/usr/sbin/ip', '-4', 'route', 'show', 'default'])
-            return not (router in out and interface in out)
+            def kernel_gone_frr_kept():
+                if route_str not in self.getFRRconfig():
+                    return False
+                out = cmdl(['/usr/sbin/ip', '-4', 'route', 'show', 'default'])
+                return not (router in out and interface in out)
 
-        gone, _ = self.wait_for_result(kernel_gone_frr_kept, True, pause=1, timeout=10)
-        self.assertTrue(gone, 'kernel default still present or FRR line was removed')
+            gone, _ = self.wait_for_result(
+                kernel_gone_frr_kept, True, pause=1, timeout=10
+            )
+            self.assertTrue(
+                gone, 'kernel default still present or FRR line was removed'
+            )
 
-        cmdl(['systemctl', 'kill', '-s', 'SIGUSR1', f'dhclient@{interface}.service'])
-        self.assert_in_frrconfig(route_str)
+            self.run_same_address_renew(interface, router, default_distance)
+            self.assert_in_frrconfig(route_str)
 
-        def kernel_has_default():
-            out = cmdl(['/usr/sbin/ip', '-4', 'route', 'show', 'default'])
-            return router in out and interface in out
+            def kernel_has_default():
+                out = cmdl(['/usr/sbin/ip', '-4', 'route', 'show', 'default'])
+                return router in out and interface in out
 
-        result, _ = self.wait_for_result(kernel_has_default, True, pause=1, timeout=30)
-        self.assertTrue(
-            result,
-            'kernel default not reinstalled after RENEW while FRR kept the line',
-        )
-
-        self.cli_delete(interface_path + ['address'])
-        self.cli_commit()
-        while process_named_running('dhclient', cmdline=interface, timeout=10):
-            sleep(0.250)
+            result, _ = self.wait_for_result(
+                kernel_has_default, True, pause=1, timeout=30
+            )
+            self.assertTrue(
+                result,
+                'kernel default missing after RENEW while FRR kept the line',
+            )
+        finally:
+            if started:
+                self.release_test_dhcp(interface)
 
 if __name__ == '__main__':
     unittest.main(verbosity=2, failfast=VyOSUnitTestSHIM.TestCase.debug_on())
