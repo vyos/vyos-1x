@@ -99,7 +99,10 @@ class Analyzer:
         for pattern_compiled, pattern_config in self.config.items():
             # Check if syslog id is presented in config and matches
             syslog_id = pattern_config.get('syslog_id')
-            if syslog_id and message['SYSLOG_IDENTIFIER'] != syslog_id:
+            if syslog_id and message.get('SYSLOG_IDENTIFIER') != syslog_id:
+                continue
+            # Journal entries are not required to carry a MESSAGE field
+            if not isinstance(message.get('MESSAGE'), str):
                 continue
             if pattern_compiled.fullmatch(message['MESSAGE']):
                 # Add message to environment variables
@@ -152,7 +155,7 @@ if __name__ == '__main__':
         if data.process() != journal.APPEND:
             continue
         for entry in data:
-            message = entry['MESSAGE']
+            message = entry.get('MESSAGE')
             pid = -1
             try:
                 pid = entry['_PID']
