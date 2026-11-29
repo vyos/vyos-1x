@@ -19,6 +19,7 @@ import sys
 import typing
 
 from datetime import datetime
+from datetime import timedelta
 from glob import glob
 from ipaddress import ip_address
 from tabulate import tabulate
@@ -107,7 +108,11 @@ def _get_formatted_server_leases(raw_data, family='inet'):
             state = lease.get('state')
             start = datetime.fromtimestamp(lease.get('start'))
             end = datetime.fromtimestamp(lease.get('end')) if lease.get('end') else '-'
-            remain = lease.get('remaining')
+            remain = (
+                timedelta(seconds=lease.get('remaining'))
+                if lease.get('remaining')
+                else '-'
+            )
             pool = lease.get('pool')
             hostname = lease.get('hostname')
             origin = lease.get('origin')
@@ -134,7 +139,11 @@ def _get_formatted_server_leases(raw_data, family='inet'):
             state = lease.get('state')
             start = datetime.fromtimestamp(lease.get('last_communication'))
             end = datetime.fromtimestamp(lease.get('end')) if lease.get('end') else '-'
-            remain = lease.get('remaining')
+            remain = (
+                timedelta(seconds=lease.get('remaining'))
+                if lease.get('remaining')
+                else '-'
+            )
             lease_type = lease.get('type')
             pool = lease.get('pool')
             hostname = lease.get('hostname')

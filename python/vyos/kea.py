@@ -14,6 +14,7 @@
 # License along with this library.  If not, see <http://www.gnu.org/licenses/>.
 
 import json
+import math
 import os
 import re
 import socket
@@ -723,10 +724,11 @@ def kea_get_server_leases(
 
         now = datetime.now(timezone.utc)
         if lease['valid-lft'] > 0 and lease['expire_time'] > now:
-            # clear the microseconds before subtraction for visual clarity
-            data_lease['remaining'] = lease['expire_time'].replace(
-                microsecond=0
-            ) - now.replace(microsecond=0)
+            # keep whole seconds, raw output should be JSON serializable;
+            # round up so that unexpired leases never show zero
+            data_lease['remaining'] = math.ceil(
+                (lease['expire_time'] - now).total_seconds()
+            )
 
         # Do not add old leases
         if (
