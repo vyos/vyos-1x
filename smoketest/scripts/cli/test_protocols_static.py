@@ -1071,8 +1071,10 @@ class TestProtocolsStatic(VyOSUnitTestSHIM.TestCase):
         started = False
         try:
             self.cli_set(interface_path + ['address', 'dhcp'])
-            self.cli_commit()
+            # A failed commit leaves the set in the session. tearDown does
+            # not delete this node, so its commit would apply address dhcp.
             started = True
+            self.cli_commit()
 
             router = self.wait_for_dhcp_router(interface)
             route_str = (
@@ -1136,8 +1138,10 @@ class TestProtocolsStatic(VyOSUnitTestSHIM.TestCase):
         started = False
         try:
             self.cli_set(interface_path + ['address', 'dhcp'])
-            self.cli_commit()
+            # A failed commit leaves the set in the session. tearDown does
+            # not delete this node, so its commit would apply address dhcp.
             started = True
+            self.cli_commit()
 
             router = self.wait_for_dhcp_router(interface)
             route_str = (
