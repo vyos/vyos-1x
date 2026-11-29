@@ -40,7 +40,7 @@ exclude_users=*{{ ',' + exclude_users | join(',') if exclude_users is vyos_defin
 #  number (server=1.1.1.1:49).  It is strongly recommended that you NOT
 #  add secret keys to this file, because it is world readable.
 {% if tacacs.server is vyos_defined %}
-{%     for server, server_config in tacacs.server.items() %}
+{%     for server, server_config in tacacs.server.items() if server_config.disable is not vyos_defined %}
 secret={{ server_config.key }}
 server={{ server }}:{{ server_config.port }}
 

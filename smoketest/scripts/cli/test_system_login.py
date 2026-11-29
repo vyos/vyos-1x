@@ -621,6 +621,27 @@ class TestSystemLogin(VyOSUnitTestSHIM.TestCase):
         # Remove rendered tac_plus daemon configuration
         shutil.rmtree(tac_plus_config)
 
+    def test_system_login_tacacs_disabled_server(self):
+        # A disabled TACACS server must not be rendered into the PAM and NSS
+        # configuration files
+        tacacs_secret = 'VyOSsecretVyOS'
+        server_enabled = '100.64.0.21'
+        server_disabled = '100.64.0.22'
+
+        for server in [server_enabled, server_disabled]:
+            self.cli_set(base_path + ['tacacs', 'server', server, 'key', tacacs_secret])
+        self.cli_set(base_path + ['tacacs', 'server', server_disabled, 'disable'])
+
+        self.cli_commit()
+
+        for config_file in ['/etc/tacplus_servers', '/etc/tacplus_nss.conf']:
+            config = read_file(config_file)
+            self.assertIn(f'server={server_enabled}:', config)
+            self.assertNotIn(f'server={server_disabled}:', config)
+
+        self.cli_delete(base_path + ['tacacs'])
+        self.cli_commit()
+
     def test_system_login_tacacs_no_server(self):
         # TACACS configured without any server must raise ConfigError and
         # not crash verify() with an AttributeError

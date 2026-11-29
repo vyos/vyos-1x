@@ -20,7 +20,7 @@
 timeout={{ tacacs.timeout }}
 
 {% if tacacs.server is vyos_defined %}
-{%     for server, server_config in tacacs.server.items() %}
+{%     for server, server_config in tacacs.server.items() if server_config.disable is not vyos_defined %}
 secret={{ server_config.key }}
 server={{ server }}:{{ server_config.port }}
 {%     endfor %}
