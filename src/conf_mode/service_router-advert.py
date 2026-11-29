@@ -69,7 +69,7 @@ def verify(rtradv):
             nat64_supported_lengths = [32, 40, 48, 56, 64, 96]
             for prefix, prefix_config in interface_config['nat64prefix'].items():
                 if IPv6Network(prefix).prefixlen not in nat64_supported_lengths:
-                    raise ConfigError(f'Invalid NAT64 prefix length for "{prefix}", can only be one of: /' + ', /'.join(nat64_supported_lengths))
+                    raise ConfigError(f'Invalid NAT64 prefix length for "{prefix}", can only be one of: /' + ', /'.join(map(str, nat64_supported_lengths)))
 
                 if int(prefix_config['valid_lifetime']) < interval_max:
                     raise ConfigError(f'NAT64 valid-lifetime must not be smaller then "interval max" which is "{interval_max}"!')
