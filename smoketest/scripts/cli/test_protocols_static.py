@@ -246,7 +246,11 @@ class TestProtocolsStatic(VyOSUnitTestSHIM.TestCase):
         # default first. addCleanup runs after tearDown, so it is too late.
         self.cli_delete(['interfaces', 'ethernet', interface, 'address'])
         self.cli_commit()
-        while process_named_running('dhclient', cmdline=interface, timeout=10):
+        # timeout= waits for the process to appear. It does not bound how
+        # long a still-running dhclient keeps this loop alive.
+        deadline = time() + 10
+        while process_named_running('dhclient', cmdline=interface):
+            self.assertLess(time(), deadline, f'dhclient on {interface} did not stop')
             sleep(0.250)
 
     def run_same_address_renew(self, interface, router, metric):
