@@ -166,6 +166,29 @@ class TestSNMPService(VyOSUnitTestSHIM.TestCase):
         config = get_config_value('view RESTRICTED    included .1')
         self.assertIn('80', config)
 
+    def test_snmp_trap_target(self):
+        # IPv6 trap targets must be rendered with the udp6 transport and the
+        # address in brackets, otherwise the port can not be told apart from
+        # the address
+        community = 'VyOS'
+        trap_targets = {
+            '192.0.2.55': '192.0.2.55',
+            '2001:db8::55': 'udp6:[2001:db8::55]',
+        }
+
+        self.cli_set(base_path + ['community', community, 'authorization', 'ro'])
+        for trap_target in trap_targets:
+            self.cli_set(base_path + ['trap-target', trap_target, 'community', community])
+
+        self.cli_commit()
+
+        config = read_file(SNMPD_CONF)
+        for trap_target, expected in trap_targets.items():
+            port = default_value(base_path + ['trap-target', trap_target, 'port'])
+            self.assertIn(f'trap2sink {expected}:{port} {community}', config)
+
+        self.assertTrue(process_named_running(PROCESS_NAME))
+
     def test_snmpv3_sha(self):
         # Check if SNMPv3 can be configured with SHA authentication
         # and service runs

@@ -129,7 +129,7 @@ smuxpeer {{ peer }}
 {% if trap_target is vyos_defined %}
 # if there is a problem - tell someone!
 {%     for trap, trap_config in trap_target.items() %}
-trap2sink {{ trap }}:{{ trap_config.port }} {{ trap_config.community }}
+trap2sink {{ 'udp6:' if trap | is_ipv6 }}{{ trap | bracketize_ipv6 }}:{{ trap_config.port }} {{ trap_config.community }}
 {%     endfor %}
 {% endif %}
 
