@@ -775,10 +775,14 @@ async def config_file_op(data: ConfigFileModel, background_tasks: BackgroundTask
             return error(400, f"'{op}' is not a valid operation")
 
     except ConfigSessionError as e:
-        session.discard()
+        # Only a failed load/merge leaves partial changes to discard; a failed
+        # save or confirm must not wipe changes staged by other requests
+        if op in ('load', 'merge'):
+            session.discard()
         return error(400, str(e))
     except Exception:
-        session.discard()
+        if op in ('load', 'merge'):
+            session.discard()
         LOG.critical(traceback.format_exc())
         return error(500, 'An internal error occurred. Check the logs for details.')
     finally:
