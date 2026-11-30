@@ -715,11 +715,11 @@ class TestHTTPSService(VyOSUnitTestSHIM.TestCase):
         self.cli_set(base_path + ['api', 'rest'])
         self.cli_commit()
 
-        # There is no dialer interface to reconnect on the smoketest host; we
-        # only check that nginx forwards the endpoint to the API server
-        # instead of rejecting it
+        # The name must not match dialer_interface_re, so no real link is
+        # redialed on a smoketest host that has a pppoe0 peer; we only check
+        # that nginx forwards the endpoint to the API server
         payload = {
-            'data': '{"op": "reconnect", "path": ["interface", "pppoe0"]}',
+            'data': '{"op": "reconnect", "path": ["interface", "test-absent0"]}',
             'key': f'{key}',
         }
         r = request('POST', url, verify=False, headers=headers, data=payload)
