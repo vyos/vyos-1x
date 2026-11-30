@@ -20,6 +20,7 @@
 
 import asyncio
 import hmac
+import inspect
 import json
 import copy
 import logging
@@ -144,6 +145,10 @@ def auth_required(
     session.id = key_id
 
 
+# Starlette 1.5+ takes field limits in FormParser; older releases take only the stream
+FORM_PARSER_LIMITS = 'max_fields' in inspect.signature(FormParser).parameters
+
+
 # override Request and APIRoute classes in order to convert form request to json;
 # do all explicit validation here, for backwards compatibility of error messages;
 # the explicit validation may be dropped, if desired, in favor of native
@@ -204,7 +209,10 @@ class MultipartRequest(Request):
                     raise exc
             elif content_type == b'application/x-www-form-urlencoded':
                 try:
-                    form_parser = FormParser(self.orig_headers, self.stream())
+                    limits = {}
+                    if FORM_PARSER_LIMITS:
+                        limits = {'max_fields': max_fields, **kwargs}
+                    form_parser = FormParser(self.orig_headers, self.stream(), **limits)
                     self._form = await form_parser.parse()
                 except MultiPartException as exc:
                     # newer Starlette limits the number and size of fields
