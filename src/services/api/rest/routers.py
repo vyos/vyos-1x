@@ -438,12 +438,12 @@ def _execute_configure_op(
     # so the lock is really global
     lock.acquire()
 
-    config = Config(session_env=env)
-
     status = 200
     msg = None
     error_msg = None
     try:
+        # Inside try so the finally releases the lock if construction fails
+        config = Config(session_env=env)
         for c in data:
             op = c.op
             op_error = ConfigSessionError(f"'{op}' is not a valid operation")
