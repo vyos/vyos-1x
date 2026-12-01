@@ -1,4 +1,4 @@
-# Copyright VyOS maintainers and contributors <maintainers@vyos.io>
+# Copyright (C) VyOS Inc.
 #
 # This library is free software; you can redistribute it and/or
 # modify it under the terms of the GNU Lesser General Public
@@ -29,6 +29,7 @@ import json
 import os
 import re
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 from vyos.defaults import directories
@@ -39,6 +40,9 @@ STORE_VERSION = 1
 
 # The real path, not '/config': naming runs before the bind mount is up.
 store_path = Path(directories['config']) / 'interface-mapping.json'
+
+# held by everything which loads the store, changes it and saves it again
+lock_path = Path('/run/vyos-interface-mapping.lock')
 
 # Most stable first: a firmware slot index survives PCI renumbering, a path
 # does not. The MAC-derived entry is a last resort for paravirtual buses.
@@ -182,8 +186,13 @@ def permanent_mac(ifname: str, sys_class_net: str = '/sys/class/net') -> str:
 def recorded_mac(ifname: str) -> str:
     """The address naming recorded for this name. It outlives a dataplane
     taking the port over, which leaves nothing in sysfs to read it from.
+
+    Until the boot renames it, a renamed port is still known by its old name
+    here, and the map has it under the new one.
     """
-    return load_store().get('hardware', {}).get(ifname, '')
+    store = load_store()
+    name = waiting_renames(store).get(ifname, ifname)
+    return store.get('hardware', {}).get(name, '')
 
 
 def is_wireless(ifname: str, sys_class_net: str = '/sys/class/net') -> bool:
@@ -323,7 +332,132 @@ def load_store(path: Path = None) -> dict:
         hyperv = sorted({n for n in hyperv if n in interfaces})
         if hyperv:
             store['hyperv'] = hyperv
+
+    # operator renames the configuration has not caught up with yet:
+    # {name in the configuration: name in this store}
+    pending = data.get('pending')
+    if isinstance(pending, dict):
+        pending = {old: new for old, new in pending.items()
+                   if isinstance(old, str) and isinstance(new, str)
+                   and old != new and new in interfaces}
+        if pending:
+            store['pending'] = pending
+            # those the boot renamed the interface for: the configuration
+            # is what is left to follow
+            renamed = data.get('renamed')
+            renamed = {o: n for o, n in renamed.items()
+                       if pending.get(o) == n
+                       } if isinstance(renamed, dict) else {}
+            if renamed:
+                store['renamed'] = renamed
+            # what a boot carried into the configuration, until it is cleared
+            record = data.get('renamed_config')
+            if (renamed and isinstance(record, dict)
+                    and isinstance(record.get('digest'), str)
+                    and isinstance(record.get('applied'), dict)):
+                store['renamed_config'] = {
+                    'digest': record['digest'],
+                    'applied': {o: n for o, n in record['applied'].items()
+                                if renamed.get(o) == n}}
     return store
+
+
+def waiting_renames(store: dict) -> dict:
+    """Pending renames the boot has not renamed the interface for yet: the
+    running system still knows the interface by its old name."""
+    renamed = store.get('renamed', {})
+    return {o: n for o, n in store.get('pending', {}).items()
+            if o not in renamed}
+
+
+@contextmanager
+def store_lock():
+    """Serialise load, change and save of the store between writers, or one
+    saving a copy it loaded earlier discards what another saved meanwhile.
+    """
+    import fcntl
+
+    with open(lock_path, 'a') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+# the names an operator may give: ethernet only, the namespace the CLI reads,
+# and short enough to leave a VLAN suffix room in the kernel's 15 characters
+_RENAMEABLE = re.compile(r'eth(0|[1-9][0-9]{0,6})')
+
+
+class RenameError(ValueError):
+    pass
+
+
+def rename(store: dict, old: str, new: str) -> dict:
+    """A copy of the store with the hardware recorded under 'old' recorded
+    under 'new' instead. If 'new' is taken, the two names swap hardware.
+
+    The configuration still uses the names it had at the last boot, so the
+    rename is also recorded as pending, folded into whatever was pending
+    already: renaming back cancels it, renaming again only moves the target.
+    """
+    for name in (old, new):
+        if not _RENAMEABLE.fullmatch(name):
+            raise RenameError(f"'{name}' is not an ethernet interface name")
+    if old == new:
+        raise RenameError(f"'{old}' already has that name")
+
+    interfaces = store.get('interfaces', {})
+    pending = store.get('pending', {})
+    if old not in interfaces:
+        if old in pending:
+            raise RenameError(f"'{old}' is renamed to '{pending[old]}' on "
+                              f"the next boot - rename '{pending[old]}' "
+                              'instead')
+        raise RenameError(f"'{old}' is not in the interface map")
+
+    # the boot renamed the interface but could not carry the configuration
+    # along: renaming back is the way out, anything else would build on it
+    renamed = store.get('renamed', {})
+    if renamed.get(new) != old:
+        for cfg, cur in renamed.items():
+            if {old, new} & {cfg, cur}:
+                raise RenameError(
+                    f"'{cur}' is still waiting for its configuration under "
+                    f"'{cfg}' to follow - remove the configuration in the way "
+                    f"and reboot, or rename '{cur}' back to '{cfg}'")
+
+    def swapped(name):
+        if name == old:
+            return new
+        if name == new:
+            return old
+        return name
+
+    new_store = {
+        'version': STORE_VERSION,
+        'interfaces': {swapped(n): k for n, k in interfaces.items()},
+        'hardware': {swapped(n): m
+                     for n, m in store.get('hardware', {}).items()},
+    }
+    for field in ('absent', 'hyperv'):
+        names = sorted(swapped(n) for n in store.get(field, []))
+        if names:
+            new_store[field] = names
+
+    # the configuration name behind each current one
+    origin = {n: n for n in interfaces}
+    origin.update({cur: cfg for cfg, cur in store.get('pending', {}).items()})
+    pending = {origin[cur]: swapped(cur) for cur in origin}
+    pending = {cfg: cur for cfg, cur in pending.items() if cfg != cur}
+    if pending:
+        new_store['pending'] = pending
+    renamed = {o: n for o, n in renamed.items() if pending.get(o) == n}
+    if renamed:
+        new_store['renamed'] = renamed
+
+    return new_store
 
 
 def encrypted_config_volume() -> bool:
@@ -471,6 +605,9 @@ def resolve(devices: list, store: dict, adopt: bool = True) -> tuple:
     # A recorded name stays off-limits even while its slot is empty, so new
     # hardware cannot inherit an absent interface's name and configuration.
     reserved = set(entries)
+    # a name renamed away is still the configuration's - and, until the next
+    # boot, the running system's - for the port it was taken from
+    reserved |= set(store.get('pending', {}))
     remaining = list(devices)
     # what the last pass recorded: names already missing then, and names
     # whose NIC was a Hyper-V one
@@ -602,6 +739,14 @@ def resolve(devices: list, store: dict, adopt: bool = True) -> tuple:
     )
     if hyperv:
         new_store['hyperv'] = hyperv
+    # carried until the configuration has been renamed to match
+    pending = {old: new for old, new in store.get('pending', {}).items()
+               if new in new_interfaces}
+    if pending:
+        new_store['pending'] = pending
+        for field in ('renamed', 'renamed_config'):
+            if field in store:
+                new_store[field] = store[field]
 
     return plan, new_store, report
 
@@ -661,9 +806,14 @@ def _pinned_driver(path: Path, key: str) -> str:
     return m.group(1) if m else ''
 
 
-def sync_link_files(store: dict, link_dir: Path = None, devices: list = None) -> list:
+def sync_link_files(store: dict, link_dir: Path = None, devices: list = None,
+                    hold_pending: bool = False) -> list:
     """One .link file per recorded name, so udev applies it as the device is
     added - before anything can observe a probe-order name.
+
+    hold_pending renders a pending rename under the name the running system
+    still uses, so a port probed again before the reboot keeps it. The boot
+    pass renames it, and renders the new name.
     """
     link_dir = link_dir or LINK_DIR
     link_dir.mkdir(parents=True, exist_ok=True)
@@ -678,8 +828,12 @@ def sync_link_files(store: dict, link_dir: Path = None, devices: list = None) ->
         if key and is_hyperv_nic(device):
             drivers[key] = _HYPERV_DRIVER
 
+    running = ({new: old for old, new in waiting_renames(store).items()}
+               if hold_pending else {})
+
     written = {}
     for name, key in store.get('interfaces', {}).items():
+        name = running.get(name, name)
         # never for a radio: the key is the phy's address, which every
         # interface created on that phy shares, so the file would rename
         # whichever of them udev saw next

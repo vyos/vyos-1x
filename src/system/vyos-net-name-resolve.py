@@ -35,7 +35,9 @@ from vyos.ifconfig.ifname_store import discover_devices
 from vyos.ifconfig.ifname_store import load_store
 from vyos.ifconfig.ifname_store import resolve
 from vyos.ifconfig.ifname_store import save_store
+from vyos.ifconfig.ifname_store import store_lock
 from vyos.ifconfig.ifname_store import sync_link_files
+from vyos.ifconfig.ifname_store import waiting_renames
 from vyos.system.image import is_running_as_container
 from vyos.utils.process import run
 
@@ -131,6 +133,39 @@ def refuse_renames_in_use(plan: dict,
     return allowed, refused
 
 
+def hold_pending_renames(plan: dict, store: dict) -> tuple:
+    """Split off what an operator's rename asks for. The running
+    configuration still uses the old name until the next boot renames it,
+    so renaming the interface now would leave it unconfigured.
+    """
+    pending = set(waiting_renames(store).values())
+    allowed = {old: new for old, new in plan.items() if new not in pending}
+    held = {old: new for old, new in plan.items() if new in pending}
+    return allowed, held
+
+
+def mark_renamed(store: dict, report: dict, targets: set, applied: dict):
+    """Record the operator's renames this boot carried out, for the
+    configuration to follow. An interface whose hardware is absent has no
+    name to disagree with. One whose rename was refused or failed keeps its
+    old name, and so does its configuration - it is retried next boot.
+    """
+    assigned = set()
+    for names in report.values():
+        assigned |= set(names)
+    done = set(applied.values())
+    renamed = dict(store.get('renamed', {}))
+    for cfg, cur in waiting_renames(store).items():
+        if cur not in assigned or cur not in targets or cur in done:
+            renamed[cfg] = cur
+        else:
+            logger.error(f"'{cfg}' was not renamed to '{cur}' - its "
+                         'configuration keeps the old name, the rename is '
+                         'retried on the next boot')
+    if renamed:
+        store['renamed'] = renamed
+
+
 def rename_interface(old: str, new: str) -> bool:
     run(f'ip link set dev {old} down')
     code = run(f'ip link set dev {old} name {new}')
@@ -144,8 +179,8 @@ def rename_interface(old: str, new: str) -> bool:
 def safe_bulk_rename(plan: dict) -> dict:
     """Stage every interface under a scratch name derived from its ifindex
     before assigning the final ones, so the batch cannot collide on a
-    permutation or a cycle. Only new hardware reaches this - udev has already
-    named everything the store knows.
+    permutation or a cycle. Only new hardware and an operator's rename reach
+    this - udev has already named everything else the store knows.
     """
     if not plan:
         return {}
@@ -243,6 +278,16 @@ def main(hotplug: bool = False):
         # so a merely late NIC is not treated as new
         devices = wait_for_settle(devices)
 
+    # only from here on: an operator's rename saved meanwhile would be lost
+    # otherwise, and it must not wait for the hardware to settle
+    with store_lock():
+        naming_pass(hotplug, devices)
+
+
+def naming_pass(hotplug: bool, devices: list):
+    store = load_store()
+    known = set(store['interfaces'].values())
+
     absent = _unmatched(known, devices)
     for name, key in sorted(store['interfaces'].items()):
         if key in absent:
@@ -281,19 +326,29 @@ def main(hotplug: bool = False):
             f'NIC {mac}, which took its place - verify it is the port you '
             'expect before relying on its configuration'
         )
+    targets = set(plan.values())
+    held = {}
+    if hotplug:
+        plan, held = hold_pending_renames(plan, store)
+        for old, target in sorted(held.items()):
+            logger.info(f"'{old}' is renamed to '{target}' on the next boot")
     plan, refused = refuse_renames_in_use(plan)
     for old, target in sorted(refused.items()):
         logger.warning(
             f"'{old}' is in use and was not renamed to '{target}' - the map "
             'and the running system disagree until the next boot'
         )
+    refused.update(held)
     applied = safe_bulk_rename(plan)
+    if not hotplug:
+        mark_renamed(store, report, targets, applied)
 
     persisted = save_store(store)
     if persisted:
-        # render so udev applies the names on the next boot
+        # render so udev applies the names on the next boot - an operator's
+        # rename only once a boot has renamed the interface
         try:
-            sync_link_files(store, devices=devices)
+            sync_link_files(store, devices=devices, hold_pending=True)
         except OSError as e:
             logger.error(f'could not write .link files: {e}')
     else:

@@ -28,7 +28,11 @@ from pathlib import Path
 
 from vyos.configtree import ConfigTree
 from vyos.defaults import directories
+from vyos.ifconfig.ifname_rename import blocked_renames
+from vyos.ifconfig.ifname_rename import rename_in_config
 from vyos.ifconfig.ifname_store import load_store
+from vyos.ifconfig.ifname_store import save_store
+from vyos.ifconfig.ifname_store import store_lock
 from vyos.utils.permission import get_cfg_group_id
 
 debug = False
@@ -53,69 +57,156 @@ def get_interface_type(intf: str) -> str:
     return ''
 
 
-def get_wireless_physical_device(intf: str) -> str:
+def get_wireless_physical_device(intf: str, sys_class_net: str) -> str:
     """The phy a wireless interface belongs to."""
     try:
         return os.path.basename(
-            os.readlink(f'/sys/class/net/{intf}/phy80211'))
+            os.readlink(f'{sys_class_net}/{intf}/phy80211'))
     except OSError:
         return ''
 
 
-def interface_rescan(config_path: str):
+def config_digest(text: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def write_config(path: Path, text: str):
+    """Replace the configuration in one step, so a boot cut short leaves the
+    old one or the new one, never a file half written."""
+    import tempfile
+
+    st = path.stat()
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.name}.')
+    try:
+        with os.fdopen(fd, 'w') as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, stat.S_IMODE(st.st_mode))
+        os.chown(tmp, st.st_uid, st.st_gid)
+        os.replace(tmp, path)
+        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def apply_renames(store: dict, config: ConfigTree, text: str) -> tuple:
+    """Carry the renames this boot gave the interfaces into the
+    configuration, before any node is added - or the new name would be added
+    bare, and the configuration left under the old one.
+
+    Returns whether the configuration changed, and the renames it now
+    reflects. One whose new name is still configured for another interface
+    is not among them: it stays on record and is retried every boot.
+
+    A configuration this already renamed, on a boot cut short before the
+    record was cleared, is left alone - renaming a swap again undoes it.
+    """
+    renamed = store.get('renamed', {})
+    if not renamed:
+        return False, {}
+    record = store.get('renamed_config')
+    if record and record['digest'] == config_digest(text):
+        logger.info('The interface renames were carried into the '
+                    'configuration already')
+        return False, record['applied']
+
+    blocked = blocked_renames(config, renamed)
+    changes, conflicts = rename_in_config(config, renamed)
+    for line in changes:
+        logger.info(f'Renamed {line}')
+    for line in conflicts:
+        logger.error(f'Not renamed, {line}')
+    for old, new in sorted(blocked.items()):
+        logger.error(f"'{old}' was renamed to '{new}', its configuration was "
+                     f"not: the configuration has '{new}' for another "
+                     'interface. Remove one of them and reboot, or rename '
+                     f"'{new}' back to '{old}'")
+    applied = {o: n for o, n in renamed.items() if o not in blocked}
+    return bool(changes), applied
+
+
+def interface_rescan(config_path: str, sys_class_net: str = '/sys/class/net'):
     """Add a node for every named interface which does not have one yet."""
-    store = load_store()
+    config_path = Path(config_path)
+    with store_lock():
+        store = load_store()
 
-    # a reserved name whose hardware is absent has nothing to create a node for
-    names = [name for name in sorted(store.get('interfaces', {}))
-             if Path(f'/sys/class/net/{name}').is_dir()]
+        try:
+            text = config_path.read_text()
+        except OSError as e:
+            logger.critical(f'OSError {e}')
+            exit(1)
 
-    # radios are not in the map - every interface on a phy carries that phy's
-    # address, so there is nothing there to anchor a name to. Take them from
-    # the system instead, or a new one never gets a node at all.
-    names += sorted(entry.name for entry in Path('/sys/class/net').iterdir()
-                    if (entry / 'phy80211').exists()
-                    and entry.name not in names)
+        config = ConfigTree(text)
+        changed, applied = apply_renames(store, config, text)
 
-    logger.debug(f'named interfaces present: {names}')
+        # a reserved name whose hardware is absent has nothing to create a
+        # node for
+        net = Path(sys_class_net)
+        names = [name for name in sorted(store.get('interfaces', {}))
+                 if (net / name).is_dir()]
 
-    try:
-        config_file = Path(config_path).read_text()
-    except OSError as e:
-        logger.critical(f'OSError {e}')
-        exit(1)
+        # radios are not in the map - every interface on a phy carries that
+        # phy's address, so there is nothing there to anchor a name to. Take
+        # them from the system instead, or a new one never gets a node at all.
+        names += sorted(entry.name for entry in net.iterdir()
+                        if (entry / 'phy80211').exists()
+                        and entry.name not in names)
 
-    config = ConfigTree(config_file)
-    changed = False
+        logger.debug(f'named interfaces present: {names}')
 
-    for intf in names:
-        intf_type = get_interface_type(intf)
-        if not intf_type:
-            continue
-        if config.exists(['interfaces', intf_type, intf]):
-            continue
+        for intf in names:
+            intf_type = get_interface_type(intf)
+            if not intf_type:
+                continue
+            if config.exists(['interfaces', intf_type, intf]):
+                continue
 
-        logger.info(f"Adding '{intf}' to the configuration")
-        if not config.exists(['interfaces', intf_type]):
-            config.set(['interfaces', intf_type])
-            config.set_tag(['interfaces', intf_type])
-        config.set(['interfaces', intf_type, intf])
-        changed = True
+            logger.info(f"Adding '{intf}' to the configuration")
+            if not config.exists(['interfaces', intf_type]):
+                config.set(['interfaces', intf_type])
+                config.set_tag(['interfaces', intf_type])
+            config.set(['interfaces', intf_type, intf])
+            changed = True
 
-        if intf_type == 'wireless':
-            phy = get_wireless_physical_device(intf)
-            if phy:
-                config.set(['interfaces', intf_type, intf, 'physical-device'],
-                           value=phy)
+            if intf_type == 'wireless':
+                phy = get_wireless_physical_device(intf, sys_class_net)
+                if phy:
+                    config.set(['interfaces', intf_type, intf,
+                                'physical-device'], value=phy)
 
-    if not changed:
-        return
+        if changed:
+            text = config.to_string()
+            # recorded before the write, so a boot cut short after it can
+            # tell the configuration was renamed, and which renames it holds
+            if 'renamed' in store:
+                store['renamed_config'] = {'digest': config_digest(text),
+                                           'applied': applied}
+                if not save_store(store):
+                    logger.error('could not record the interface renames')
+            try:
+                write_config(config_path, text)
+            except OSError as e:
+                logger.critical(f'OSError {e}')
+                exit(1)
 
-    try:
-        Path(config_path).write_text(config.to_string())
-    except OSError as e:
-        logger.critical(f'OSError {e}')
-        exit(1)
+        if 'renamed' in store:
+            for field in ('pending', 'renamed'):
+                store[field] = {o: n for o, n in store[field].items()
+                                if o not in applied}
+                if not store[field]:
+                    store.pop(field)
+            store.pop('renamed_config', None)
+            if not save_store(store):
+                logger.error('could not clear the interface renames')
 
 
 def main():
