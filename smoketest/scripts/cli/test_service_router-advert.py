@@ -214,7 +214,7 @@ class TestServiceRADVD(VyOSUnitTestSHIM.TestCase):
         # Invalid NAT64 prefix length for "2001:db8::/34", can only be one of:
         # /32, /40, /48, /56, /64, /96
         self.cli_set(base_path + ['nat64prefix', nat64prefix_invalid])
-        with self.assertRaises(ConfigSessionError):
+        with self.assertRaisesRegex(ConfigSessionError, 'Invalid NAT64 prefix length'):
             self.cli_commit()
         self.cli_delete(base_path + ['nat64prefix', nat64prefix_invalid])
 
