@@ -107,6 +107,15 @@ class TestDNSDynamicMigration5to6(unittest.TestCase):
         )
         self.assertIsNone(self.parse(path))
 
+    def test_canonical_md5_name(self):
+        for alg in (
+            'hmac-md5.sig-alg.reg.int',
+            'hmac-md5.sig-alg.reg.int.',
+            '"HMAC-MD5.SIG-ALG.REG.INT"',
+        ):
+            path = self._write(f'key "k" {{ algorithm {alg}; secret "aGVsbG8="; }};')
+            self.assertEqual(self.parse(path), ('k', 'md5', 'aGVsbG8='), alg)
+
     def test_missing_file_returns_none(self):
         self.assertIsNone(self.parse('/does/not/exist/foo.key'))
 

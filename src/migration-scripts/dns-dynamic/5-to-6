@@ -41,8 +41,10 @@ base_path = ['service', 'dns', 'dynamic', 'name']
 tsig_key_block_re = re.compile(
     r'\bkey\s+"([^"]+)"\s*\{(.*?)\}\s*;', re.IGNORECASE | re.DOTALL
 )
+# also accepts the canonical HMAC-MD5 name 'hmac-md5.sig-alg.reg.int[.]'
 tsig_algorithm_re = re.compile(
-    r'algorithm\s+"?(?:hmac-)?([a-z0-9]+)"?\s*;', re.IGNORECASE
+    r'algorithm\s+"?(?:hmac-)?([a-z0-9]+)(?:\.sig-alg\.reg\.int\.?)?"?\s*;',
+    re.IGNORECASE,
 )
 tsig_secret_re = re.compile(r'secret\s+"([^"]+)"\s*;', re.IGNORECASE)
 # BIND comments (#, //, /* */); quoted strings are matched first so a '//'
