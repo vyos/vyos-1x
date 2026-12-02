@@ -29,12 +29,12 @@ def vti_updown_db_exists():
     return os.path.exists(VTI_WANT_UP_IFLIST)
 
 @contextmanager
-def _vti_updown_db_lock():
+def _vti_updown_db_lock(timeout=0):
     """Serialise access to the VTI up/down DB across the concurrent updown-hook
     invocations (one per VTI) that strongSwan fires during a coordinated rekey,
     which would otherwise lost-update the shared state file."""
     lock = Lock(VTI_UPDOWN_LOCK_NAME)
-    lock.acquire()  # timeout=0 -> block until acquired
+    lock.acquire(timeout)  # timeout=0 -> block until acquired
     try:
         yield
     finally:
@@ -80,6 +80,18 @@ def remove_vti_updown_db():
             # do not need to provide a functional interface dict supplier
             db.commit(lambda _: None)
         os.unlink(VTI_WANT_UP_IFLIST)
+
+
+def reset_vti_updown_db():
+    """Drops the connection entries. Only call while strongSwan is not running."""
+    with _vti_updown_db_lock(timeout=10):
+        if not vti_updown_db_exists():
+            return
+        with open(VTI_WANT_UP_IFLIST, 'r+') as f:
+            db = VTIUpDownDB(f)
+            if db.removeAllConnections():
+                db.commit(lambda _: None)
+
 
 class VTIUpDownDB:
     # The VTI Up-Down DB is a text-based database of space-separated "ifspecs".
@@ -162,6 +174,16 @@ class VTIUpDownDB:
         interfaces_to_bring_down = [ifspec.split(':')[0] for ifspec in removed_ifspecs]
         self._ifsDown.update(interfaces_to_bring_down)
         self._ifsUp.difference_update(interfaces_to_bring_down)
+
+    def removeAllConnections(self):
+        """Removes all connection entries, keeping the persistent ones.
+        Returns whether any entry was removed."""
+        removed_ifspecs = [ifspec for ifspec in self._ifspecs if ':' in ifspec]
+        for ifspec in removed_ifspecs:
+            del self._ifspecs[ifspec]
+        for interface in {ifspec.split(':')[0] for ifspec in removed_ifspecs}:
+            self._bringDownIfUnwanted(interface)
+        return bool(removed_ifspecs)
 
     def setPersistentInterfaces(self, interface_list):
         """ Updates the set of persistently up interfaces to match the given list """
