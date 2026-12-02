@@ -1,0 +1,235 @@
+#
+# Copyright (C) VyOS Inc.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+"""VPP status for op-mode and syslog.
+
+Kept in the 'vpp_status' JSONStorage, /run/vpp/vpp_status.json. Other
+code may add its own keys to the same storage; JSONStorage keeps every key
+it does not touch. Example content:
+
+    {
+        "failures": {
+            "vpp": {
+                "reason": "eth1: failed to create LCP pair: <error>",
+                "at_boot": false,
+                "crash": false
+            }
+        }
+    }
+
+- 'failures': the last failure per component, with the reason: 'vpp'
+  for VPP itself, or a VPP interface (e.g. 'vpplo1') that failed to apply
+  at boot. 'at_boot' is true when it failed in the boot commit, which then
+  leaves it out of the running configuration; op-mode reports it as failed
+  to load at boot. 'crash' is true when VPP stopped outside a commit and
+  the failure handler is adding the configuration back.
+"""
+
+import re
+
+from functools import wraps
+
+from vyos.logger import getLogger
+from vyos.utils.boot import boot_configuration_complete
+from vyos.utils.process import cmdl
+from vyos.vpp.configdb import JSONStorage
+
+STORAGE_NAME = 'vpp_status'
+FAILURES = 'failures'
+FAILURE_HANDLER = 'vpp-failure-handler.service'
+
+try:
+    log = getLogger('vpp-status', format='%(name)s: %(message)s', address='/dev/log')
+except ValueError:
+    # already created by an earlier import in this process
+    log = getLogger('vpp-status')
+
+
+def _never_fail(default=type(None)):
+    """Log and skip a storage error: the status must never fail a commit,
+    the boot or op-mode
+
+    Covers a lock that does not go away (FileExistsError), file errors
+    (OSError) and a damaged file (ValueError from the JSON parser).
+
+    Args:
+        default (Callable, optional): makes the value to return instead,
+            e.g. dict for {}. Defaults to returning None.
+    """
+
+    def decorator(func):
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            try:
+                return func(*args, **kwargs)
+            except (OSError, ValueError) as e:
+                log.error(f'VPP status storage error: {e}')
+                return default()
+
+        return wrapper
+
+    return decorator
+
+
+@_never_fail(dict)
+def get_failure(component: str) -> dict:
+    """Get the last failure of a component
+
+    Args:
+        component (str): component name, e.g. 'vpp'
+
+    Returns:
+        dict: {'reason': str, 'at_boot': bool, 'crash': bool}, or {} if there
+            is none
+    """
+    with JSONStorage(STORAGE_NAME) as storage:
+        return storage.read(FAILURES, {}).get(component, {})
+
+
+@_never_fail(dict)
+def get_failures() -> dict:
+    """Get the last failure of every component
+
+    Returns:
+        dict: component name -> failure, as get_failure() returns it, e.g.
+            {'vpplo1': {'reason': '...', 'at_boot': True, 'crash': False}}
+    """
+    with JSONStorage(STORAGE_NAME) as storage:
+        return storage.read(FAILURES, {})
+
+
+def failed_at_boot() -> list[str]:
+    """List the VPP interfaces that failed to apply at boot
+
+    VPP itself is left out: op-mode reports its failure on its own.
+
+    Returns:
+        list[str]: reasons, each starting with the interface name, e.g.
+            ['vpplo1: VPP admin state differs from configuration
+            (expected: up, actual: down)']
+    """
+    return [
+        f['reason']
+        for component, f in get_failures().items()
+        if component != 'vpp' and f.get('at_boot')
+    ]
+
+
+def unwrap_error(error: Exception) -> str:
+    """Get the text of an error without the line wrapping of ConfigError
+
+    ConfigError wraps its text at 72 characters; the log and op-mode need
+    it as one line.
+
+    Args:
+        error (Exception): e.g. a ConfigError with
+            'rte_eth_rx_queue_setup[port:0,\nerrno:-22]'
+
+    Returns:
+        str: e.g. 'rte_eth_rx_queue_setup[port:0, errno:-22]'
+    """
+    return ' '.join(str(error).split())
+
+
+@_never_fail()
+def set_failure(
+    component: str, reason: str, at_boot: bool = False, crash: bool = False
+) -> None:
+    """Record why a component could not be applied, or stopped
+
+    A failure after a crash keeps the crash in front of it: the failure
+    handler adds back the configuration the component ran, which can fail
+    too.
+
+    Args:
+        component (str): component name, e.g. 'vpp'
+        reason (str): e.g. 'eth1: failed to create LCP pair: <error>'
+        at_boot (bool, optional): failed in the boot commit. Defaults to False.
+        crash (bool, optional): stopped outside a commit, e.g. killed by a
+            signal. Defaults to False.
+    """
+    with JSONStorage(STORAGE_NAME) as storage:
+        failures = storage.read(FAILURES, {})
+        previous = failures.get(component, {})
+        if previous.get('crash') and not crash:
+            reason = f"{previous['reason']}; then {reason}"
+        failures[component] = {'reason': reason, 'at_boot': at_boot, 'crash': crash}
+        storage.write(FAILURES, failures)
+
+
+@_never_fail()
+def clear_failure(component: str) -> None:
+    """Remove the failure of a component, e.g. once it was applied
+
+    Args:
+        component (str): component name, e.g. 'vpp'
+    """
+    with JSONStorage(STORAGE_NAME) as storage:
+        failures = storage.read(FAILURES, {})
+        if component in failures:
+            del failures[component]
+            storage.write(FAILURES, failures)
+
+
+def record_boot_failure(component: str, error: Exception) -> None:
+    """Record why a VPP interface failed to apply at boot
+
+    Only at boot: the boot commit leaves the failed interface out of the
+    running configuration, and no one sees its error. After boot, the commit
+    error reports it.
+
+    Args:
+        component (str): interface name, e.g. 'vpplo1'
+        error (Exception): what failed, e.g. the ConfigError of the check
+    """
+    if boot_configuration_complete():
+        return
+    # Start a new line at each interface name, e.g. 'vpplo1: ...' and
+    # 'vpplo1.10: ...'
+    name = rf'{re.escape(component)}(\.\d+)?: '
+    text = unwrap_error(error)
+    if not re.match(name, text):
+        text = f'{component}: {text}'
+    set_failure(component, re.sub(rf' (?={name})', '\n', text), at_boot=True)
+
+
+@_never_fail()
+def clear() -> None:
+    """Remove all failures
+
+    Used when VPP is removed, except by the failure handler, which adds it
+    back: every VPP feature is configured under 'vpp' and goes with it.
+    """
+    # Only the key this module owns; other code may keep its data here
+    with JSONStorage(STORAGE_NAME) as storage:
+        storage.write(FAILURES, {})
+
+
+def failure_handler_running() -> bool:
+    """Check if the failure handler is adding the VPP configuration back
+
+    While it runs, 'vpp' is deleted for a moment and VPP is stopped. Op-mode
+    shows 'restarting' then, not that temporary state
+    """
+    try:
+        state = cmdl(
+            ['systemctl', 'show', '--value', '-p', 'ActiveState', FAILURE_HANDLER]
+        )
+    except OSError:
+        return False
+    # A oneshot unit is 'activating' until it ends
+    return state in ('active', 'activating')

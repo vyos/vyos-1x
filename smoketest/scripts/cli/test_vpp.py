@@ -2633,6 +2633,77 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         self.cli_delete(['interfaces', 'ethernet', interface, 'vif'])
         self.cli_commit()
 
+    def test_31_vpp_status_report(self):
+        # Each commit checks the state of the interfaces it applies.
+        # 'show vpp status' shows what is true now
+        show_status = ['show', 'vpp', 'status']
+        vif_up = f'{interface}.100'
+        vif_down = f'{interface}.200'
+        loopback_path = interfaces_path + ['loopback', 'vpplo12']
+
+        self.cli_set(['interfaces', 'ethernet', interface, 'vif', '100'])
+        self.cli_set(['interfaces', 'ethernet', interface, 'vif', '200', 'disable'])
+        self.cli_set(loopback_path + ['vif', '10'])
+        self.cli_commit()
+
+        # No false reports, a disabled vif included
+        self.assertIn('VPP status: ok', self.op_mode(show_status))
+
+        # VPP admin state changed by hand: a mismatch
+        rc_cmd(f'sudo vppctl set interface state {vif_up} down')
+        out = self.op_mode(show_status)
+        self.assertIn('VPP status: mismatch', out)
+        self.assertRegex(
+            out,
+            rf'interface\s+{re.escape(vif_up)}\s+VPP admin state differs '
+            r'from configuration\s+up\s+down',
+        )
+        # Fixed by hand: shown as fixed at once
+        rc_cmd(f'sudo vppctl set interface state {vif_up} up')
+        self.assertIn('VPP status: ok', self.op_mode(show_status))
+
+        # A disabled interface brought up
+        rc_cmd(f'sudo vppctl set interface state {vif_down} up')
+        out = self.op_mode(show_status)
+        self.assertIn('VPP status: mismatch', out)
+        self.assertRegex(
+            out,
+            rf'interface\s+{re.escape(vif_down)}\s+VPP admin state differs '
+            r'from configuration\s+down\s+up',
+        )
+        rc_cmd(f'sudo vppctl set interface state {vif_down} down')
+
+        # Kernel admin state differs. With lcp-sync off, bringing the VPP
+        # side up does not bring the kernel side up too
+        rc_cmd('sudo vppctl lcp lcp-sync off')
+        rc_cmd(f'sudo ip link set {vif_up} down')
+        rc_cmd(f'sudo vppctl set interface state {vif_up} up')
+        out = self.op_mode(show_status)
+        self.assertRegex(
+            out,
+            rf'interface\s+{re.escape(vif_up)}\s+kernel admin state differs '
+            r'from configuration\s+up\s+down',
+        )
+        rc_cmd(f'sudo ip link set {vif_up} up')
+        self.assertIn('VPP status: ok', self.op_mode(show_status))
+
+        rc_cmd('sudo vppctl lcp lcp-sync on')
+
+        # A commit that touches the interface brings the configured state back
+        rc_cmd(f'sudo vppctl set interface state {vif_up} down')
+        self.cli_set(
+            ['interfaces', 'ethernet', interface, 'vif', '100', 'description', 'up']
+        )
+        self.cli_commit()
+        self.assertIn('VPP status: ok', self.op_mode(show_status))
+
+        # A vif on a disabled parent is expected down, not reported
+        self.cli_set(loopback_path + ['disable'])
+        self.cli_commit()
+        self.assertIn('VPP status: ok', self.op_mode(show_status))
+        self.cli_delete(loopback_path + ['disable'])
+        self.cli_commit()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2, failfast=VyOSUnitTestSHIM.TestCase.debug_on())
