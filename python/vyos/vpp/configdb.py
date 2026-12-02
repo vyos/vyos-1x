@@ -19,7 +19,12 @@ from json import loads as json_loads, dumps as json_dumps
 from pathlib import Path
 from typing import Any
 
+from vyos.utils.locking import Lock
+from vyos.utils.locking import LockTimeoutError
+
 STORAGE_LOCATION = '/run/vpp'
+# Seconds to wait for another process to close the same storage
+LOCK_TIMEOUT = 2
 
 
 class JSONStorage:
@@ -46,7 +51,6 @@ class JSONStorage:
         self.__temporary = False
 
         self.__storage = Path(f'{STORAGE_LOCATION}/{name}.json')
-        self.__lock_file = Path(f'{STORAGE_LOCATION}/{name}.lock')
 
         # prepare a folder
         storage_dir = Path(STORAGE_LOCATION)
@@ -55,21 +59,37 @@ class JSONStorage:
 
         # initialize lock status
         self.__locked = False
-        if self.__storage_locked():
+        # Held until close(): without it, two processes could open the same
+        # storage, and the one closing later would write its old copy over
+        # the other's changes. flock() is released by the kernel when the
+        # holder dies, so a killed process does not leave the storage locked
+        self.__file_lock = Lock(f'vpp_storage_{name}')
+        try:
+            self.__file_lock.acquire(timeout=LOCK_TIMEOUT)
+        except LockTimeoutError:
+            # Nothing opened here, so nothing for __del__ to close: close()
+            # would fail on the missing cache
+            self.__closed = True
             raise FileExistsError(f'Cannot open locked storage: {self.__storage}')
-        self.__lock_file.touch()
 
-        if not self.__storage.exists():
-            try:
-                self.__storage.touch()
-            except Exception as err:
-                print(f'Unable to initiate storage: {err}')
-                raise err
-            # prepare an empty cache
-            self.__cache: dict[Any, Any] = {}
-        else:
-            # load a cache from file
-            self.__cache = self.__load_file()
+        try:
+            if not self.__storage.exists():
+                try:
+                    self.__storage.touch()
+                except Exception as err:
+                    print(f'Unable to initiate storage: {err}')
+                    raise err
+                # prepare an empty cache
+                self.__cache: dict[Any, Any] = {}
+            else:
+                # load a cache from file
+                self.__cache = self.__load_file()
+        except Exception:
+            # This object took the lock above; release it, or every later
+            # open would wait for it (e.g. on a damaged file)
+            self.__file_lock.release()
+            self.__closed = True
+            raise
 
     def __del__(self) -> None:
         self.close()
@@ -96,9 +116,10 @@ class JSONStorage:
             # or remove a file
             else:
                 self.__storage.unlink(missing_ok=True)
-            # unlock a storage
-            self.__lock_file.unlink(missing_ok=True)
         finally:
+            # Also when writing failed, or the storage stays locked
+            if not self.__temporary:
+                self.__file_lock.release()
             self.__closed = True
 
     def __check_types(self, data: Any) -> None:
@@ -155,16 +176,6 @@ class JSONStorage:
         if not self.__locked:
             raise FileNotFoundError(f'Access is already unlocked: {self.__storage}')
         self.__locked = False
-
-    def __storage_locked(self) -> bool:
-        """Check if a storage is locked
-
-        Returns:
-            bool: Lock status
-        """
-        if self.__lock_file.exists():
-            return True
-        return False
 
     def delete(self, key: Any = None) -> None:
         """Delete data from a storage or a full storage
