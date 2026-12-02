@@ -18,7 +18,9 @@
 
 import os
 import re
+import shutil
 import socket
+import tempfile
 import time
 import unittest
 from collections import defaultdict
@@ -2613,6 +2615,86 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         self.cli_delete(['interfaces', 'ethernet', interface, 'vif'])
         self.cli_commit()
 
+    def test_31_vpp_status_report(self):
+        # With the boot configuration applied, the check after boot gives no
+        # warning, also when the state differs from it. 'show vpp status' shows
+        # what is true now
+
+        # Stands in for the configuration loaded at boot
+        boot_dir = tempfile.mkdtemp()
+        boot_file = os.path.join(boot_dir, 'vpp-state-check.boot')
+        # The check run once after boot: compares the boot configuration with
+        # the running one and checks VPP
+        check = f'sudo env BOOTFILE={boot_file} /usr/libexec/vyos/vpp_state_check.py'
+        # Marker created by the check if part of the boot configuration is not
+        # applied or VPP is not running; makes 'configure' warn
+        not_applied = '/run/vpp/not_applied'
+        show_status = ['show', 'vpp', 'status']
+        vif_up = f'{interface}.100'
+        vif_down = f'{interface}.200'
+        loopback_path = interfaces_path + ['loopback', 'vpplo12']
+
+        self.cli_set(['interfaces', 'ethernet', interface, 'vif', '100'])
+        self.cli_set(['interfaces', 'ethernet', interface, 'vif', '200', 'disable'])
+        self.cli_set(loopback_path + ['vif', '10'])
+        self.cli_commit()
+        self.cli_save(boot_file)
+
+        # No false reports, a disabled vif included
+        rc, out = rc_cmd(check)
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(os.path.exists(not_applied))
+        self.assertIn('VPP status: ok', self.op_mode(show_status))
+
+        # VPP admin state differs: a mismatch, but no warning
+        rc_cmd(f'sudo vppctl set interface state {vif_up} down')
+        rc, out = rc_cmd(check)
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(os.path.exists(not_applied))
+        out = self.op_mode(show_status)
+        self.assertIn('VPP status: mismatch', out)
+        self.assertRegex(
+            out,
+            rf'interface\s+{re.escape(vif_up)}\s+VPP admin state differs '
+            r'from configuration\s+up\s+down',
+        )
+        # Fixed by hand: shown as fixed at once
+        rc_cmd(f'sudo vppctl set interface state {vif_up} up')
+        self.assertIn('VPP status: ok', self.op_mode(show_status))
+
+        # A disabled interface brought up
+        rc_cmd(f'sudo vppctl set interface state {vif_down} up')
+        out = self.op_mode(show_status)
+        self.assertIn('VPP status: mismatch', out)
+        self.assertRegex(
+            out,
+            rf'interface\s+{re.escape(vif_down)}\s+VPP admin state differs '
+            r'from configuration\s+down\s+up',
+        )
+        rc_cmd(f'sudo vppctl set interface state {vif_down} down')
+
+        # Kernel admin state differs; without lcp-sync VPP stays up
+        rc_cmd('sudo vppctl lcp lcp-sync off')
+        rc_cmd(f'sudo ip link set {vif_up} down')
+        rc_cmd(f'sudo vppctl set interface state {vif_up} up')
+        out = self.op_mode(show_status)
+        self.assertRegex(
+            out,
+            rf'interface\s+{re.escape(vif_up)}\s+kernel admin state differs '
+            r'from configuration\s+up\s+down',
+        )
+        rc_cmd(f'sudo ip link set {vif_up} up')
+        rc_cmd('sudo vppctl lcp lcp-sync on')
+        self.assertIn('VPP status: ok', self.op_mode(show_status))
+
+        # A vif on a disabled parent is expected down, not reported
+        self.cli_set(loopback_path + ['disable'])
+        self.cli_commit()
+        self.assertIn('VPP status: ok', self.op_mode(show_status))
+        self.cli_delete(loopback_path + ['disable'])
+        self.cli_commit()
+
+        shutil.rmtree(boot_dir)
 
 if __name__ == '__main__':
     unittest.main(verbosity=2, failfast=VyOSUnitTestSHIM.TestCase.debug_on())

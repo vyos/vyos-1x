@@ -18,6 +18,10 @@
                 echo "You may want to check and reload the boot config"
             fi
         fi
+        # Written by the VPP check after boot, see vyos.vpp.status
+        if [ -e /run/vpp/not_applied ]; then
+            echo "WARNING: VPP is not running the boot configuration, see 'show vpp status'"
+        fi
         history -w
         export _OFR_CONFIGURE=ok
         newgrp vyattacfg

@@ -23,12 +23,19 @@ from tabulate import tabulate
 from vyos.configquery import ConfigTreeQuery
 from vyos.utils.process import rc_cmd
 
+from vyos.utils.process import is_systemd_service_active
 from vyos.vpp import VPPControl
+from vyos.vpp import status as vpp_status
+from vyos.vpp.state_check.interfaces import VPP_ADMIN_UP
+from vyos.vpp.state_check.interfaces import VPP_LINK_UP
 from vyos.vpp.utils import (
     vpp_ifaces_list,
     vpp_ip_addresses_by_index,
     vpp_ifaces_stats,
 )
+
+# Same legend as 'show interfaces'
+CODES = 'Codes: S - State, L - Link, u - Up, D - Down, A - Admin Down'
 
 
 def get_iproute_address_list(interface: str) -> list:
@@ -165,9 +172,15 @@ def show_interfaces_dataplane(interfaces_list: list, filter_type: str = 'all') -
 
         mac = str(interface.get('l2_address', 'n/a'))
         mtu = interface.get('mtu', [])[0]
-        # state
+        # Admin and link state, as 'show interfaces' shows them: u/u, u/D,
+        # A/D. Admin down is always A/D there; VPP may still flag the link up,
+        # e.g. on a VLAN whose parent has carrier
         flags = interface.get('flags')
-        state = 'up' if flags == 3 else 'down'
+        if flags & VPP_ADMIN_UP:
+            link = 'u' if flags & VPP_LINK_UP else 'D'
+            state = f'u/{link}'
+        else:
+            state = 'A/D'
 
         iftype = interface.get('interface_dev_type').split()[0]
 
@@ -180,10 +193,10 @@ def show_interfaces_dataplane(interfaces_list: list, filter_type: str = 'all') -
         'IP Address',
         'MAC',
         'MTU',
-        'State',
+        'S/L',
     ]
     table = sorted(table)
-    return tabulate(table, headers=headers, tablefmt='simple')
+    return CODES + '\n' + tabulate(table, headers=headers, tablefmt='simple')
 
 
 def show_interfaces_hardware(intf_name) -> str:
@@ -229,10 +242,25 @@ if __name__ == '__main__':
     args = parser.parse_args()
 
     config = ConfigTreeQuery()
+    failure = vpp_status.get_failure('vpp')
 
     if not config.exists('vpp settings interface'):
+        # Not applied at boot, or the failure handler deleted 'vpp' and could
+        # not add the previous configuration back
+        if failure:
+            when = ' to load at boot' if failure.get('at_boot') else ''
+            print(f'VPP configuration failed{when}: {failure["reason"]}')
+            exit(1)
         print('VPP interfaces not configured')
         exit(0)
+
+    # Checking the service first avoids VPPControl's retries and traceback
+    if not is_systemd_service_active('vpp.service'):
+        reason = failure.get('reason', 'unknown reason')
+        if failure.get('at_boot'):
+            reason = f'failed at boot: {reason}'
+        print(f'VPP is not running: {reason}')
+        exit(1)
 
     vpp = VPPControl()
     dp_ifaces_list = vpp_ifaces_list(vpp.api)
