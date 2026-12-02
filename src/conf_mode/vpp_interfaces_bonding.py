@@ -36,6 +36,8 @@ from vyos.vpp.config_verify import verify_vpp_remove_interface
 from vyos.vpp.config_verify import verify_vpp_interface_not_in_feature
 from vyos.vpp.utils import cli_ifaces_list
 from vyos.vpp.utils import vlan_members
+from vyos.vpp import status as vpp_status
+from vyos.vpp.state_check.interfaces import check_interfaces
 
 
 def _get_bond_mode(mode_name: str) -> int:
@@ -78,6 +80,9 @@ def get_config(config=None) -> dict:
     base = ['interfaces', 'vpp', 'bonding']
 
     ifname, config = get_interface_dict(conf, base)
+    # Added by this commit; at boot every interface is
+    if not conf.exists_effective(base + [ifname]):
+        config['new_interface'] = {}
 
     # A VLAN sub-interface inherits the parent MTU when its own is unset; set it
     # explicitly so a removed sub-interface MTU reverts to the parent instead of
@@ -252,9 +257,25 @@ def apply(config):
         bond.remove()
 
     if 'deleted' in config:
+        vpp_status.clear_failure(ifname)
         return None
 
-    bond.update(config)
+    try:
+        bond.update(config)
+        # The interface and its VLANs must be in VPP with the configured
+        # admin state; a difference fails the commit
+        check_interfaces(bond.vpp, config)
+    except Exception as e:
+        vpp_status.record_boot_failure(ifname, e)
+        # Remove only a new interface. An existing one stays in the running
+        # configuration, though remove() above may have taken it out of VPP
+        if 'new_interface' in config:
+            bond.remove_after_failure()
+        else:
+            # Its dependents, e.g. bridge membership, may have gone with it
+            call_dependents()
+        raise
+    vpp_status.clear_failure(ifname)
 
     call_dependents()
 
