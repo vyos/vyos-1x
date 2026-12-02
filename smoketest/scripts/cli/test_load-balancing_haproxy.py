@@ -929,9 +929,11 @@ class TestLoadBalancingReverseProxy(VyOSUnitTestSHIM.TestCase):
         # With ip_nonlocal_bind=1 the address is allowed - switch it off
         nonlocal_bind = sysctl_read(['net', 'ipv4', 'ip_nonlocal_bind'])
         self.addCleanup(
-            call, f'sudo sysctl -wq net.ipv4.ip_nonlocal_bind={nonlocal_bind}'
+            lambda: self.assertEqual(
+                call(f'sudo sysctl -wq net.ipv4.ip_nonlocal_bind={nonlocal_bind}'), 0
+            )
         )
-        call('sudo sysctl -wq net.ipv4.ip_nonlocal_bind=0')
+        self.assertEqual(call('sudo sysctl -wq net.ipv4.ip_nonlocal_bind=0'), 0)
 
         # A wildcard address is on no interface, but needs none. It also
         # replaces HAProxy's own listener on a specific address.
@@ -1001,6 +1003,9 @@ class TestLoadBalancingReverseProxy(VyOSUnitTestSHIM.TestCase):
             base_path + ['service', haproxy_service_name, 'description', 'vip-test']
         )
         self.cli_commit()
+        # Accepted means rendered - the bind must not be dropped
+        config = read_file(HAPROXY_CONF)
+        self.assertIn(f'bind {addr_listen}:{haproxy_service_port}', config)
 
         # Another service holds the port on any address, HAProxy cannot bind
         # it once the virtual address is added
@@ -1154,11 +1159,11 @@ class TestLoadBalancingReverseProxy(VyOSUnitTestSHIM.TestCase):
         # A prefix length is refused, with and without interface
         self.cli_delete(listen_path)
         self.cli_set(listen_path + [f'{link_local[0]}/64%{dummy}'])
-        with self.assertRaises(ConfigSessionError):
+        with self.assertRaisesRegex(ConfigSessionError, r'without\s+a\s+prefix\s+length'):
             self.cli_commit()
         self.cli_delete(listen_path)
         self.cli_set(listen_path + [f'{link_local[0]}/64'])
-        with self.assertRaises(ConfigSessionError):
+        with self.assertRaisesRegex(ConfigSessionError, r'without\s+a\s+prefix\s+length'):
             self.cli_commit()
 
         # A shell command after "%" must be refused and never run
