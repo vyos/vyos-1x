@@ -18,11 +18,6 @@ from pathlib import Path
 
 from pyroute2.iproute import IPRoute
 
-try:
-    from vpp_papi import VPPIOError, VPPValueError
-except ImportError:  # pylint: disable=import-error
-    VPPIOError = VPPValueError = None
-
 from vyos import ConfigError
 from vyos import airbag
 from vyos.base import Warning
@@ -45,6 +40,7 @@ from vyos.utils.kernel import check_kmod
 from vyos.utils.kernel import unload_kmod
 from vyos.utils.kernel import list_loaded_modules
 from vyos.utils.process import call
+from vyos.utils.process import cmdl
 from vyos.utils.process import is_systemd_service_active
 from vyos.utils.system import sysctl_read
 from vyos.utils.system import sysctl_read_default
@@ -76,6 +72,7 @@ from vyos.vpp.configdb import JSONStorage
 airbag.enable()
 
 service_name = 'vpp'
+failure_handler = 'vpp-failure-handler.service'
 service_conf = Path(f'/run/vpp/{service_name}.conf')
 systemd_override = '/run/systemd/system/vpp.service.d/10-override.conf'
 # Marker present while the failure handler's commit deletes 'vpp'
@@ -834,6 +831,39 @@ def initialize_interface(iface, driver, iface_config) -> None:
         control_host.rename_iface(iface_new_name, iface)
 
 
+def _start_failure_handler(config) -> bool:
+    """Have the failure handler apply the previous VPP configuration again
+    once this commit ends
+
+    Args:
+        config (dict): VPP configuration of this commit
+
+    Returns:
+        bool: True if systemd accepted the request, False if there is no
+            previous configuration, the handler is already running, or the
+            request was refused (e.g. the unit is masked)
+    """
+    # At boot there is no previous configuration to go back to
+    if not boot_configuration_complete():
+        return False
+    # VPP is added by this commit
+    if 'effective' not in config:
+        return False
+    # The handler's own commit failed; starting it again would loop
+    try:
+        state = cmdl(
+            ['systemctl', 'show', '--value', '-p', 'ActiveState', failure_handler]
+        )
+    except OSError:
+        # systemd could not be queried; do not let that skip the rollback
+        return False
+    if state in ('active', 'activating'):
+        return False
+    # --no-block: the handler waits for this commit, which holds the lock.
+    # Non-zero if systemd could not queue the start
+    return call(f'systemctl start --no-block {failure_handler}') == 0
+
+
 def apply(config):
     # modrpobe modules
     modules = ('vfio_iommu_type1', 'vfio_pci', 'vfio_pci_core', 'vfio')
@@ -985,8 +1015,11 @@ def apply(config):
                 # We found two workarounds - pause initialization (requires
                 # main code modifications).
                 # And this one
-                dev_index = iproute.link_lookup(ifname=iface)[0]
-                iproute.link('set', index=dev_index, state='up')
+                # A list of matching interface indexes, empty if there is none
+                dev_indexes = iproute.link_lookup(ifname=iface)
+                if not dev_indexes:
+                    raise ConfigError(f'kernel interface {iface} does not exist')
+                iproute.link('set', index=dev_indexes[0], state='up')
 
                 # Set rx-mode. Should be configured after interface state set to UP
                 rx_mode = interface_rx_mode
@@ -1002,19 +1035,28 @@ def apply(config):
             # Synchronize routes via LCP
             vpp_control.lcp_resync()
 
-        except (VPPIOError, VPPValueError, VppNotRunningError) as e:
+        # Any error, not only VPP API ones: an unexpected exception here used
+        # to skip the rollback and leave VPP running half-configured
+        except Exception as e:  # pylint: disable=broad-exception-caught
             # if cannot connect to VPP or an error occurred then
             # we need to stop vpp service and initialize interfaces
             call(f'systemctl stop {service_name}.service')
+            # The clean stop above does not trigger OnFailure= of vpp.service,
+            # which covers crashes and start failures outside a commit.
+            # Requested before the interfaces are restored, so that an error
+            # there cannot prevent it
+            restart = _start_failure_handler(config)
             for iface, iface_config in config['settings']['interface'].items():
                 initialize_interface(
                     iface, iface_config['driver'], config['persist_config'][iface]
                 )
 
-            raise ConfigError(
-                f'An error occurred: {e}. '
-                'VPP service will be restarted with the previous configuration'
-            )
+            if restart:
+                raise ConfigError(
+                    f'An error occurred: {e}. '
+                    'VPP service will be restarted with the previous configuration'
+                )
+            raise ConfigError(f'An error occurred: {e}. VPP service stopped')
 
     # Save persistent config
     if 'persist_config' in config and config['persist_config']:

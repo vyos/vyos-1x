@@ -194,16 +194,19 @@ class VPPControl:
             iface_type (Literal['tun', 'tap', ''], optional): Use explicit interface type in kernel. Defaults to ''.
         """
         iface_index = self.get_sw_if_index(iface_name_vpp)
-        if iface_index:
-            api_call_args: dict[str, bool | int | str] = {
-                'is_add': True,
-                'sw_if_index': iface_index,
-                'host_if_name': iface_name_kernel,
-            }
-            if iface_type:
-                iface_type_resolve = {'tun': 1, 'tap': 0}
-                api_call_args['host_if_type'] = iface_type_resolve[iface_type]
-            return self.__vpp_api_client.api.lcp_itf_pair_add_del_v2(**api_call_args)
+        if iface_index is None:
+            # Without this, check_retval fails on None with AttributeError,
+            # which the callers' error handling does not expect
+            raise VPPValueError(f'{iface_name_vpp} not found in VPP')
+        api_call_args: dict[str, bool | int | str] = {
+            'is_add': True,
+            'sw_if_index': iface_index,
+            'host_if_name': iface_name_kernel,
+        }
+        if iface_type:
+            iface_type_resolve = {'tun': 1, 'tap': 0}
+            api_call_args['host_if_type'] = iface_type_resolve[iface_type]
+        return self.__vpp_api_client.api.lcp_itf_pair_add_del_v2(**api_call_args)
 
     @_Decorators.check_retval
     @_Decorators.api_call
