@@ -718,6 +718,10 @@ start ()
 
     restore_if_missing_bootup_script post
 
+    # Log VPP configuration that was not applied, which 'configure' then
+    # warns about, and VPP state that differs from the applied configuration
+    ${vyos_libexec_dir}/vpp_state_check.py
+
     run_postconfig_scripts
     tmp=$(${vyos_libexec_dir}/read-saved-value.py --path "protocols rpki cache")
     if [[ ! -z "$tmp" ]]; then

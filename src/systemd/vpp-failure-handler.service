@@ -6,4 +6,5 @@ Type=oneshot
 User=root
 Group=vyattacfg
 UMask=0002
+ExecStartPre=-/usr/bin/python3 /usr/libexec/vyos/vpp_record_crash.py
 ExecStart=/usr/bin/python3 /usr/libexec/vyos/reset_section.py vpp --reload
