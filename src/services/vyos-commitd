@@ -239,6 +239,10 @@ def run_script(
     return True, ''
 
 
+def should_render_frr(config) -> bool:
+    return not getattr(config, 'frr_commit_failed', False)
+
+
 def call_frr_render(frr, config):
     # pylint: disable=redefined-outer-name
     def _call_frr_render(frr, config):
@@ -311,14 +315,27 @@ def process_call_data(
 
     logger.info(f'[{script_name}] {out}')
 
+    # Only a failed FRR script must block the shared FRR render: its rejected
+    # config is still in the session tree. Other nodes failing must not keep
+    # the committed routing config out of FRR.
+    if not success:
+        # restore effective paths in auxiliary config for use by, e.g.,
+        # call_frr_render
+        config_manager.update_stable_config(script_name, tag_value, args)
+
+        module = config_manager.components[script_name].module
+        if hasattr(module, 'get_frrender_dict'):
+            config.frr_commit_failed = True
+
     if last:
         scripts_called = getattr(config, 'scripts_called', [])
         logger.debug(f'scripts_called: {scripts_called}')
 
-    if last and success:
-        s, o = call_frr_render(frr, config)
-        success = s
-        out = out + o
+        if should_render_frr(config):
+            frr_config = config_manager.get_stable_config()
+            s, o = call_frr_render(frr, frr_config)
+            success = s
+            out = out + o
 
     call.set_reply(success, out)
 
