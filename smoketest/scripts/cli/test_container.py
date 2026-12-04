@@ -1611,7 +1611,7 @@ class TestContainer(VyOSUnitTestSHIM.TestCase):
         self.assertEqual(n['dns_enabled'], False)
 
     def test_network_mtu(self):
-        prefix = '10.250.191.0/24'
+        prefix = '192.0.2.0/24'
         base_name = 'ipv4'
         net_name = 'NET01'
 
