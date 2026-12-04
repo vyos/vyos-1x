@@ -355,3 +355,14 @@ class ConfigManager:
         mod = component.module
 
         mod.apply(config_dict)
+
+    #
+    # Utility functions
+    #
+
+    def call_dependents(self, script_name: str) -> None:
+        component = self.components[script_name]
+        mod = component.module
+
+        if hasattr(mod, 'call_dependents'):
+            mod.call_dependents()
