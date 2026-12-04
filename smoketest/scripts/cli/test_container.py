@@ -1620,7 +1620,6 @@ class TestContainer(VyOSUnitTestSHIM.TestCase):
 
         name = f'{base_name}-2'
         self.cli_set(base_path + ['name', name, 'image', busybox_image])
-        self.cli_set(base_path + ['name', name, 'capability', 'net-raw'])
         self.cli_set(base_path + ['name', name, 'stop-timeout', '1'])
         self.cli_set(
             base_path
@@ -1637,7 +1636,8 @@ class TestContainer(VyOSUnitTestSHIM.TestCase):
 
         n = cmd_to_json(['network', 'inspect', net_name])
         self.assertEqual(n['options']['mtu'], '1280')
-        cmdl(['podman', 'exec', name, 'ping', '-c', '1', '-W', '2',
+        pid = str(cmd_to_json(['inspect', name])['State']['Pid'])
+        cmdl(['nsenter', '-t', pid, '-n', 'ping', '-c', '1', '-W', '2',
               str(ip_interface(prefix).ip + 1)], sudo=True)
 
         for mtu, explicit_type in [('1400', True), ('1280', False)]:
@@ -1655,7 +1655,7 @@ class TestContainer(VyOSUnitTestSHIM.TestCase):
             links = json.loads(cmdl(['nsenter', '-t', pid, '-n',
                                     'ip', '-j', 'link', 'show', 'dev', 'eth0'], sudo=True))
             self.assertEqual(links[0]['mtu'], int(mtu))
-            cmdl(['podman', 'exec', name, 'ping', '-c', '1', '-W', '2',
+            cmdl(['nsenter', '-t', pid, '-n', 'ping', '-c', '1', '-W', '2',
                   str(ip_interface(prefix).ip + 1)], sudo=True)
 
     def test_uid_gid(self):
