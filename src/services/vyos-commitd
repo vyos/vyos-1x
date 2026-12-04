@@ -44,6 +44,7 @@ from vyos.configsource import ConfigSourceCache
 from vyos.configsource import ConfigSourceError
 from vyos.configdiff import get_commit_scripts
 from vyos.config import Config
+from vyos.configdep import clear_dependents
 from vyos.configdep import clear_dependents_initial
 from vyos.frrender import FRRender
 from vyos.frrender import frr_render_lock
@@ -334,7 +335,7 @@ def process_call_data(call: Call, config: Config, last: bool = False) -> None:
         call.set_reply(False, fail_msg)
         return
 
-    config.dependency_list.clear()
+    clear_dependents(config)
     clear_dependents_initial()
 
     tag_value = call.tag_value if call.tag_value is not None else ''
