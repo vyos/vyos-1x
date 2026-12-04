@@ -162,6 +162,17 @@ def set_dependents(case: str, config: 'Config',
 
     debug_print(f'set_dependents: caller {k}, current dependents {names_of(l)}')
 
+
+def clear_dependents(config: 'Config'):
+    """Clear dependents at module level and in Config instance"""
+    # pylint: disable=global-statement
+
+    global dependency_list
+
+    dependency_list = config.dependency_list
+    dependency_list.clear()
+
+
 def call_dependents():
     k = caller_name()
     l = dependency_list
