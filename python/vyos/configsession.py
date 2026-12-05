@@ -344,10 +344,14 @@ class ConfigSession(object):
 
     def comment(self, path, value=None):
         if not value:
-            value = ['']
+            value = ''
+
+        if self._vyconf_session is None:
+            out = self.__run_command([COMMENT] + path + [value])
         else:
-            value = [value]
-        self.__run_command([COMMENT] + path + value)
+            out, _ = self._vyconf_session.comment(path, value)
+
+        return out
 
     def commit(self):
         if self._vyconf_session is None:

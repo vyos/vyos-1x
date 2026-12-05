@@ -42,8 +42,8 @@ all: sharedlib
 PHONY: depends
 depends:
 	sudo sh -c 'eval $$(opam env --root=/opt/opam --set-root) ;\
-		opam pin add vyos1x-config https://github.com/vyos/vyos1x-config.git#693bd132f041505d30addce1270c4da50e237307 -y ; \
-		opam pin add vyconf https://github.com/vyos/vyconf.git#ca209bc03badb1c344907e52803fbcd612f920a4 -y'
+		opam pin add vyos1x-config https://github.com/vyos/vyos1x-config.git#c4abedb7475ecddf3119d48ce8c6812aaae26420 -y ; \
+		opam pin add vyconf https://github.com/vyos/vyconf.git#250115abfdcade2d89b561aed2d1b6339dea6eb8 -y'
 
 sharedlib: depends $(BUILDDIR)/libvyosconfig$(EXTDLL)
 
