@@ -181,6 +181,7 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
             self.assertTrue(process_named_running(PROCESS_NAME))
         finally:
             # Ensure these cleanup operations always run
+            self.cli_delete(['service', 'pppoe-server'])
             self.cli_delete(['protocols', 'mpls'])
             self.cli_delete(['interfaces', 'ethernet', interface, 'vif'])
             self.cli_delete(['interfaces', 'ethernet', interface, 'vif-s'])
@@ -1624,8 +1625,76 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         self.assertRegex(out, rf'{interface}\s+tap4096')
         self.assertRegex(out, rf'{interface}.{vni}\s+tap4096.23')
 
-        # delete PPPoE config
-        self.cli_delete(pppoe_base)
+        # A new VLAN in the range is mapped and restarts the PPPoE server.
+        # Only the ethernet config changes: the ethernet script runs the
+        # PPPoE script
+        self.cli_set(pppoe_base + ['interface', interface, 'vlan', '30-31'])
+        self.cli_commit()
+        pid = process_named_running('accel-pppd')
+        self.assertIsNotNone(pid)
+        self.cli_set(['interfaces', 'ethernet', interface, 'vif', '30'])
+        self.cli_commit()
+        new_pid = process_named_running('accel-pppd')
+        self.assertIsNotNone(new_pid)
+        self.assertNotEqual(pid, new_pid)
+
+        _, out = rc_cmd('sudo vppctl show pppoe control-plane binding')
+        self.assertRegex(out, rf'{interface}\.30\s+tap4096\.30')
+
+        # The same for a new vif-s in the range
+        pid = new_pid
+        self.cli_set(['interfaces', 'ethernet', interface, 'vif-s', '31'])
+        self.cli_commit()
+        new_pid = process_named_running('accel-pppd')
+        self.assertIsNotNone(new_pid)
+        self.assertNotEqual(pid, new_pid)
+
+        _, out = rc_cmd('sudo vppctl show pppoe control-plane binding')
+        self.assertRegex(out, rf'{interface}\.31\s+tap4096\.31')
+
+        # A protocol change creates the vif-s again: the PPPoE server
+        # restarts and the vif-s stays mapped
+        pid = process_named_running('accel-pppd')
+        self.assertIsNotNone(pid)
+        self.cli_set(
+            ['interfaces', 'ethernet', interface, 'vif-s', '31', 'protocol', '802.1q']
+        )
+        self.cli_commit()
+        new_pid = process_named_running('accel-pppd')
+        self.assertIsNotNone(new_pid)
+        self.assertNotEqual(pid, new_pid)
+
+        _, out = rc_cmd('sudo vppctl show pppoe control-plane binding')
+        self.assertRegex(out, rf'{interface}\.31\s+tap4096\.31')
+
+        # A VLAN added outside the VLAN range is not in the config file,
+        # is not mapped and does not restart the PPPoE server
+        pid = process_named_running('accel-pppd')
+        self.assertIsNotNone(pid)
+        self.cli_set(['interfaces', 'ethernet', interface, 'vif', '40'])
+        self.cli_commit()
+        self.assertEqual(pid, process_named_running('accel-pppd'))
+
+        config = read_file(config_file)
+        self.assertIn(f'interface=re:^{interface}\\.(3[0-1])$,vpp-cp=true', config)
+        self.assertNotIn(f'{interface}.40', config)
+
+        _, out = rc_cmd('sudo vppctl show pppoe control-plane binding')
+        self.assertRegex(out, rf'{interface}\.30\s+tap4096\.30')
+        self.assertNotIn(f'{interface}.40', out)
+
+        # A QoS change of a VLAN in the range restarts the PPPoE server
+        # and the VLAN stays mapped
+        self.cli_set(
+            ['interfaces', 'ethernet', interface, 'vif', '30', 'egress-qos', '0:1']
+        )
+        self.cli_commit()
+        new_pid = process_named_running('accel-pppd')
+        self.assertIsNotNone(new_pid)
+        self.assertNotEqual(pid, new_pid)
+
+        _, out = rc_cmd('sudo vppctl show pppoe control-plane binding')
+        self.assertRegex(out, rf'{interface}\.30\s+tap4096\.30')
 
     def test_17_2_vpp_pppoe_invalid_vif(self):
         # Test verify step behavior when referenced PPPoE interface does not actually exist
@@ -1656,9 +1725,6 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         self.cli_set(['interfaces', 'ethernet', interface, 'vif', vni])
         self.cli_commit()
 
-        # Cleanup PPPoE server configuration
-        self.cli_delete(pppoe_base)
-
     def test_17_3_vpp_pppoe_delete_invalid_vif(self):
         # Test verify step behavior when referenced PPPoE virtual interface was deleted
         pool = "TEST-POOL-3"
@@ -1679,9 +1745,6 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
 
         self.cli_delete(pppoe_base + ['interface', f'{interface}.{vni}'])
         self.cli_commit()
-
-        # Cleanup PPPoE server configuration
-        self.cli_delete(pppoe_base)
 
     def test_17_4_vpp_pppoe_invalid_sub_vif(self):
         # Test verify step behavior when referenced PPPoE
@@ -1715,8 +1778,134 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         )
         self.cli_commit()
 
-        # Cleanup PPPoE server configuration
-        self.cli_delete(pppoe_base)
+    def test_17_5_vpp_pppoe_bond_vlan_range(self):
+        # Subscriber VLANs (a range) and other VLANs on the same bond
+        config_file = '/run/accel-pppd/pppoe.conf'
+        pool = 'TEST-POOL-5'
+        pppoe_base = ['service', 'pppoe-server']
+        base_bond = interfaces_path + ['bonding']
+        iface_bond = 'vppbond0'
+        vpp_bond = 'BondEthernet0'
+        vlan_range = '1000-1001'
+        vlan_in_1 = '1000'
+        vlan_in_2 = '1001'
+        vlan_out = '150'
+        vlan_out_2 = '1500'
+
+        self.cli_set(base_bond + [iface_bond, 'member', 'interface', interface])
+        self.cli_set(base_bond + [iface_bond, 'vif', vlan_in_1])
+        self.cli_set(base_bond + [iface_bond, 'vif', vlan_in_2])
+        self.cli_set(
+            base_bond + [iface_bond, 'vif', vlan_out, 'address', '192.0.2.1/24']
+        )
+
+        self.cli_set(pppoe_base + ['authentication', 'mode', 'noauth'])
+        self.cli_set(pppoe_base + ['gateway-address', '192.0.6.1'])
+        self.cli_set(pppoe_base + ['client-ip-pool', pool, 'range', '192.0.6.0/24'])
+        self.cli_set(pppoe_base + ['default-pool', pool])
+        self.cli_set(pppoe_base + ['interface', iface_bond, 'vlan', vlan_range])
+        self.cli_commit()
+
+        config = read_file(config_file)
+        self.assertIn(f'interface=re:^{iface_bond}\\.(100[0-1])$,vpp-cp=true', config)
+        self.assertNotIn(f'interface={iface_bond},vpp-cp=true', config)
+
+        # Only VLANs in the range are mapped, not the bond and not VLAN 150
+        _, out = rc_cmd('sudo vppctl show pppoe control-plane binding')
+        self.assertRegex(out, rf'{vpp_bond}\.{vlan_in_1}\s+\S+\.{vlan_in_1}')
+        self.assertRegex(out, rf'{vpp_bond}\.{vlan_in_2}\s+\S+\.{vlan_in_2}')
+        self.assertNotIn(f'{vpp_bond}.{vlan_out}', out)
+        self.assertNotRegex(out, rf'{vpp_bond}\s')
+
+        # With "combined" the bond itself is mapped too
+        self.cli_set(pppoe_base + ['interface', iface_bond, 'combined'])
+        self.cli_commit()
+
+        config = read_file(config_file)
+        self.assertIn(f'interface={iface_bond},vpp-cp=true', config)
+
+        _, out = rc_cmd('sudo vppctl show pppoe control-plane binding')
+        self.assertRegex(out, rf'{vpp_bond}\s')
+        self.assertRegex(out, rf'{vpp_bond}\.{vlan_in_1}\s+\S+\.{vlan_in_1}')
+        self.assertRegex(out, rf'{vpp_bond}\.{vlan_in_2}\s+\S+\.{vlan_in_2}')
+        self.assertNotIn(f'{vpp_bond}.{vlan_out}', out)
+
+        # Changing a non-subscriber VLAN does not restart the PPPoE server
+        pid = process_named_running('accel-pppd')
+        self.assertIsNotNone(pid)
+        self.cli_set(
+            base_bond + [iface_bond, 'vif', vlan_out, 'description', 'peering']
+        )
+        self.cli_commit()
+        self.assertEqual(pid, process_named_running('accel-pppd'))
+
+        # Changing a bond option that does not recreate the bond
+        # does not restart the PPPoE server
+        self.cli_set(base_bond + [iface_bond, 'description', 'subscribers'])
+        self.cli_commit()
+        self.assertEqual(pid, process_named_running('accel-pppd'))
+
+        # Subscriber VLAN mappings are kept
+        _, out = rc_cmd('sudo vppctl show pppoe control-plane binding')
+        self.assertRegex(out, rf'{vpp_bond}\.{vlan_in_1}\s+\S+\.{vlan_in_1}')
+        self.assertRegex(out, rf'{vpp_bond}\.{vlan_in_2}\s+\S+\.{vlan_in_2}')
+
+        # Changing a subscriber VLAN that stays in the range
+        # does not restart the PPPoE server
+        self.cli_set(base_bond + [iface_bond, 'vif', vlan_in_1, 'description', 'sub'])
+        self.cli_commit()
+        self.assertEqual(pid, process_named_running('accel-pppd'))
+
+        # Deleting a subscriber VLAN restarts the PPPoE server
+        # and removes its mapping
+        self.cli_delete(base_bond + [iface_bond, 'vif', vlan_in_2])
+        self.cli_commit()
+        new_pid = process_named_running('accel-pppd')
+        self.assertIsNotNone(new_pid)
+        self.assertNotEqual(pid, new_pid)
+
+        _, out = rc_cmd('sudo vppctl show pppoe control-plane binding')
+        self.assertRegex(out, rf'{vpp_bond}\.{vlan_in_1}\s+\S+\.{vlan_in_1}')
+        self.assertNotIn(f'{vpp_bond}.{vlan_in_2}', out)
+
+        # Adding a VLAN outside the range does not restart the PPPoE server
+        # and the VLAN is not mapped
+        pid = process_named_running('accel-pppd')
+        self.cli_set(base_bond + [iface_bond, 'vif', vlan_out_2])
+        self.cli_commit()
+        self.assertEqual(pid, process_named_running('accel-pppd'))
+
+        _, out = rc_cmd('sudo vppctl show pppoe control-plane binding')
+        self.assertNotIn(f'{vpp_bond}.{vlan_out_2}', out)
+
+        # A new VLAN in the range is mapped and restarts the PPPoE server.
+        # Only the bond config changes: the bond script runs the PPPoE script
+        pid = process_named_running('accel-pppd')
+        self.assertIsNotNone(pid)
+        self.cli_set(base_bond + [iface_bond, 'vif', vlan_in_2])
+        self.cli_commit()
+        new_pid = process_named_running('accel-pppd')
+        self.assertIsNotNone(new_pid)
+        self.assertNotEqual(pid, new_pid)
+
+        _, out = rc_cmd('sudo vppctl show pppoe control-plane binding')
+        self.assertRegex(out, rf'{vpp_bond}\.{vlan_in_2}\s+\S+\.{vlan_in_2}')
+
+        # Creating the bond again restarts the PPPoE server. The new
+        # interfaces are mapped, and no mapping of the old ones is left
+        # (it would show a tap in the "Dataplane Interface" column)
+        pid = process_named_running('accel-pppd')
+        self.assertIsNotNone(pid)
+        self.cli_set(base_bond + [iface_bond, 'mac', '00:50:56:00:00:01'])
+        self.cli_commit()
+        new_pid = process_named_running('accel-pppd')
+        self.assertIsNotNone(new_pid)
+        self.assertNotEqual(pid, new_pid)
+
+        _, out = rc_cmd('sudo vppctl show pppoe control-plane binding')
+        self.assertRegex(out, rf'{vpp_bond}\.{vlan_in_1}\s+\S+\.{vlan_in_1}')
+        self.assertRegex(out, rf'{vpp_bond}\.{vlan_in_2}\s+\S+\.{vlan_in_2}')
+        self.assertNotRegex(out, r'(?m)^tap')
 
     def test_18_1_kernel_options_hugepages(self):
         default_hp_size = '2M'
@@ -2742,7 +2931,6 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         self.assertIn('VPP status: ok', self.op_mode(show_status))
         self.cli_delete(loopback_path + ['disable'])
         self.cli_commit()
-
 
     def test_32_mpls_interface(self):
         # MPLS is enabled on the VPP interface and on the tap of its LCP pair,
