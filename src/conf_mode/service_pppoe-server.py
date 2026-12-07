@@ -16,6 +16,7 @@ import os
 
 from sys import exit
 
+from vyos.base import Warning
 from vyos.config import Config
 from vyos.configdict import get_accel_dict
 from vyos.configdict import is_node_changed, node_changed
@@ -61,6 +62,66 @@ def base_ifname(ifname):
     return ifname.split('.')[0]
 
 
+def vlan_in_ranges(vlan_id, vlan_ranges):
+    # Check if a VLAN ID is in the PPPoE "vlan" option.
+    # Values are single IDs ("100") or ranges ("100-200")
+    for vlan_range in vlan_ranges:
+        start, _, end = vlan_range.partition('-')
+        if int(start) <= int(vlan_id) <= int(end or start):
+            return True
+    return False
+
+
+def get_vif_ids(conf, ifname, effective=False):
+    # Return the VLAN IDs configured on a VPP interface. It is a VPP bond
+    # or an ethernet (VPP accepts only these). Only configured VLANs exist
+    # in VPP ("vlan-mon" is not supported on VPP)
+    if ifname.startswith('vppbond'):
+        path = ['interfaces', 'vpp', 'bonding', ifname, 'vif']
+    else:
+        path = ['interfaces', 'ethernet', ifname, 'vif']
+    if effective:
+        return conf.list_effective_nodes(path, default=[])
+    return conf.list_nodes(path, default=[])
+
+
+def get_vpp_cp_interfaces(conf, interfaces, effective=False):
+    # Return the Linux interfaces PPPoE listens on in VPP. VPP sends tagged
+    # packets to the VLAN interface, not to the parent, so with a VLAN range
+    # every configured VLAN in the range is listed.
+    # effective=True uses the VLANs of the running config. "interfaces" is
+    # always the new PPPoE config: its changes restart PPPoE anyway
+    result = []
+    for ifname, iface_conf in interfaces.items():
+        if 'vpp_cp' not in iface_conf:
+            continue
+        if 'vlan' not in iface_conf:
+            result.append(ifname)
+            continue
+        result.extend(
+            f'{ifname}.{vlan_id}'
+            for vlan_id in get_vif_ids(conf, ifname, effective)
+            if vlan_in_ranges(vlan_id, iface_conf['vlan'])
+        )
+        # With a VLAN range, the parent listens only with "combined"
+        if 'combined' in iface_conf:
+            result.append(ifname)
+    # Remove duplicates: a VLAN can be listed by name and be in a range too
+    return list(dict.fromkeys(result))
+
+
+def vpp_bond_rebuilt(conf, bond):
+    # True if the bond was added, deleted or created again. The bond script
+    # creates it again when mode, hash-policy or mac changes
+    bond_path = ['interfaces', 'vpp', 'bonding', bond]
+    if conf.exists(bond_path) != conf.exists_effective(bond_path):
+        return True
+    changed = node_changed(
+        conf, bond_path, recursive=True, expand_nodes=Diff.ADD | Diff.DELETE
+    )
+    return any(option in changed for option in ('mode', 'hash-policy', 'mac'))
+
+
 def convert_pado_delay(pado_delay):
     new_pado_delay = {'delays_without_sessions': [], 'delays_with_sessions': []}
     for delay, sessions in pado_delay.items():
@@ -86,28 +147,28 @@ def get_config(config=None):
     vpp_interface_base = ['vpp', 'settings', 'interface']
     vpp_bond_interface_base = ['interfaces', 'vpp', 'bonding']
     if conf.exists(vpp_interface_base) and is_systemd_service_active('vpp.service'):
-        vpp_ifaces = conf.get_config_dict(
-            vpp_interface_base,
-            key_mangling=('-', '_'),
-            get_first_key=True,
-            no_tag_node_value_mangle=True,
+        # Sync PPPoE mappings while VPP runs, even if PPPoE uses no VPP
+        # interface: old mappings must be deleted
+        pppoe['vpp_running'] = {}
+        vpp_ifaces = conf.list_nodes(vpp_interface_base) + conf.list_nodes(
+            vpp_bond_interface_base
         )
-        vpp_bond_ifaces = conf.get_config_dict(
-            vpp_bond_interface_base,
-            key_mangling=('-', '_'),
-            get_first_key=True,
-            no_tag_node_value_mangle=True,
-        )
-        vpp_ifaces = vpp_ifaces | vpp_bond_ifaces
-        pppoe['vpp_ifaces'] = vpp_ifaces
         for interface in pppoe.get('interface', {}):
             if base_ifname(interface) in vpp_ifaces:
                 pppoe['interface'][interface]['vpp_cp'] = {}
 
-    pppoe['vpp_cp_interfaces'] = [
+    interfaces = pppoe.get('interface', {})
+    pppoe['vpp_cp_interfaces'] = get_vpp_cp_interfaces(conf, interfaces)
+    # verify() shows a warning: nobody can connect on these VLAN ranges
+    pppoe['vpp_cp_empty_vlan_ranges'] = [
         ifname
-        for ifname, iface_conf in pppoe.get('interface', {}).items()
+        for ifname, iface_conf in interfaces.items()
         if 'vpp_cp' in iface_conf
+        and 'vlan' in iface_conf
+        and not any(
+            vlan_in_ranges(vlan_id, iface_conf['vlan'])
+            for vlan_id in get_vif_ids(conf, ifname)
+        )
     ]
 
     if not conf.exists(base):
@@ -130,13 +191,11 @@ def get_config(config=None):
     changed_vpp_ifaces = node_changed(
         conf, vpp_interface_base, expand_nodes=Diff.DELETE | Diff.ADD
     )
-    changed_vpp_bond_ifaces = node_changed(
-        conf,
-        vpp_bond_interface_base,
-        recursive=True,
-        expand_nodes=Diff.DELETE | Diff.ADD,
+    # VPP bonds the PPPoE server listens on
+    pppoe_bonds = {base_ifname(i) for i in interfaces if i.startswith('vppbond')}
+    effective_vpp_cp_interfaces = get_vpp_cp_interfaces(
+        conf, interfaces, effective=True
     )
-    all_changed_vpp_ifaces = set(changed_vpp_ifaces) | set(changed_vpp_bond_ifaces)
     conditions = [
         is_node_changed(conf, base + ['client-ip-pool']),
         is_node_changed(conf, base + ['client-ipv6-pool']),
@@ -148,10 +207,14 @@ def get_config(config=None):
         # Restart is required to force existing sessions to re-negotiate.
         is_node_changed(conf, base + ['ppp-options', 'ipv6-peer-interface-id']),
         is_node_changed(conf, base + ['ppp-options', 'ipv6-peer-interface-id-secret']),
-        any(
-            base_ifname(iface) in all_changed_vpp_ifaces
-            for iface in pppoe.get('interface', {})
-        ),
+        # An ethernet PPPoE listens on was added to or removed from VPP:
+        # "vpp-cp" is turned on or off for it
+        any(base_ifname(iface) in changed_vpp_ifaces for iface in interfaces),
+        # A VPP bond PPPoE listens on was added, deleted or created again
+        any(vpp_bond_rebuilt(conf, bond) for bond in pppoe_bonds),
+        # accel-ppp-ng finds "re:" interfaces only at start: restart if a VLAN
+        # PPPoE listens on was added or deleted. Other VLANs need no restart
+        set(effective_vpp_cp_interfaces) != set(pppoe['vpp_cp_interfaces']),
     ]
     if any(conditions):
         pppoe.update({'restart_required': {}})
@@ -226,15 +289,19 @@ def verify(pppoe):
             verify_interface_func = verify_interface_exists
         verify_interface_func(pppoe, interface, warning_only=warning_only)
 
-        if 'vlan_mon' in interface_config and base_ifname(interface) in pppoe.get(
-            'vpp_ifaces', {}
-        ):
+        if 'vlan_mon' in interface_config and 'vpp_cp' in interface_config:
             raise ConfigError(
                 f'Cannot set option "vlan-mon": interface {interface} is integrated with control-plane!'
             )
 
         if 'vlan_mon' in interface_config and not 'vlan' in interface_config:
             raise ConfigError('Option "vlan-mon" requires "vlan" to be set!')
+
+    for interface in pppoe.get('vpp_cp_empty_vlan_ranges', []):
+        Warning(
+            f'None of the VLANs configured on {interface} is in its PPPoE '
+            '"vlan" range: PPPoE server will not accept connections there!'
+        )
 
     return None
 
@@ -258,14 +325,10 @@ def generate(pppoe):
 def apply(pppoe):
     systemd_service = 'accel-ppp@pppoe.service'
 
-    # delete pppoe mapping in vpp
-    if 'vpp_ifaces' in pppoe:
-        vpp = VPPControl()
-        mapping = vpp.get_pppoe_interface_mapping()
-        for dp_index, cp_index in mapping.items():
-            vpp.delete_pppoe_mapping(dp_index, cp_index)
-
     if 'remove' in pppoe:
+        # PPPoE server deleted: remove all PPPoE mappings from VPP
+        if 'vpp_running' in pppoe:
+            VPPControl().sync_pppoe_mappings([])
         call(f'systemctl stop {systemd_service}')
         for file in [pppoe_conf, pppoe_chap_secrets]:
             if os.path.exists(file):
@@ -277,12 +340,11 @@ def apply(pppoe):
     else:
         call(f'systemctl reload-or-restart {systemd_service}')
 
-    # add pppoe mapping in vpp
-    vpp_cp_ifaces_add = pppoe.get('vpp_cp_interfaces', [])
-    if vpp_cp_ifaces_add:
-        vpp = VPPControl()
-        for iface in vpp_cp_ifaces_add:
-            vpp.map_pppoe_interface(iface)
+    # A PPPoE mapping sends PPPoE packets from a VPP interface to its Linux
+    # interface, where accel-ppp-ng listens. Only missing mappings are added
+    # and old ones deleted, so connected subscribers are not affected
+    if 'vpp_running' in pppoe:
+        VPPControl().sync_pppoe_mappings(pppoe['vpp_cp_interfaces'])
 
 
 if __name__ == '__main__':

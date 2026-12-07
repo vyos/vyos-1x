@@ -283,6 +283,18 @@ def get_config(config=None):
         ethernet['vpp_bridge_members'] = deps_bridge_dict(conf)
         ethernet['vpp_xconnect_members'] = deps_xconnect_dict(conf)
 
+    # PPPoE uses a VLAN range on this VPP ethernet: when a VLAN is added or
+    # deleted, run the PPPoE script. It maps the VLANs of the range in VPP
+    # and restarts the server if they changed
+    if (
+        conf.exists(['vpp', 'settings', 'interface', ifname])
+        and conf.exists(['service', 'pppoe-server', 'interface', ifname, 'vlan'])
+        and node_changed(
+            conf, base + [ifname, 'vif'], expand_nodes=Diff.ADD | Diff.DELETE
+        )
+    ):
+        set_dependents('pppoe_server', conf)
+
     # Protocols static arp dependency
     if 'static_arp' in ethernet:
         set_dependents('static_arp', conf)
