@@ -527,6 +527,10 @@ def is_addr_assigned(
     from vyos.template import is_ipv4
     from vyos.template import is_ipv6
 
+    # is_ipv4() accepts a prefix, so reject it before the nonlocal shortcut
+    if '/' in ip_address:
+        raise ValueError(f'{ip_address} is not a single address')
+
     # A zone index pins the address to one interface, nonlocal bind does not apply
     if allow_nonlocal and '%' not in ip_address:
         if is_ipv4(ip_address) and \
@@ -536,7 +540,8 @@ def is_addr_assigned(
            sysctl_read(['net', 'ipv6', 'ip_nonlocal_bind']) == '1':
             return True
 
-    return bool(get_interfaces_by_ip(ip_address, vrf=vrf, include_vrf=include_vrf))
+    # Stop at the first interface that has it
+    return any(_iter_interfaces_by_ip(ip_address, vrf=vrf, include_vrf=include_vrf))
 
 def is_intf_addr_assigned(ifname: str, addr: str, netns: str=None) -> bool:
     """
@@ -883,8 +888,17 @@ def get_interfaces_by_ip(ip_address: str, vrf=None, include_vrf: bool = False) -
     Raises:
         ValueError: ip_address is not a single address.
     """
+    return list(_iter_interfaces_by_ip(ip_address, vrf=vrf, include_vrf=include_vrf))
+
+
+def _iter_interfaces_by_ip(ip_address: str, vrf=None, include_vrf: bool = False):
+    """Yield the names of interfaces assigned the given IP address"""
     import netifaces
     from vyos.utils.dict import dict_search
+
+    # is_intf_addr_assigned() would match a prefix against the assigned one
+    if '/' in ip_address:
+        raise ValueError(f'{ip_address} is not a single address')
 
     # A zone index ("fe80::1%eth0") names the one interface to look at
     candidates = netifaces.interfaces()
@@ -892,7 +906,6 @@ def get_interfaces_by_ip(ip_address: str, vrf=None, include_vrf: bool = False) -
         ip_address, zone = ip_address.split('%', 1)
         candidates = [zone] if zone in candidates else []
 
-    ifaces = []
     for interface in candidates:
         # Only an interface of the requested VRF may satisfy the lookup - an
         # enslaved interface and a VRF device alike belong to their own L3
@@ -906,9 +919,7 @@ def get_interfaces_by_ip(ip_address: str, vrf=None, include_vrf: bool = False) -
                 continue
 
         if is_intf_addr_assigned(interface, ip_address):
-            ifaces.append(interface)
-
-    return ifaces
+            yield interface
 
 
 def fqdn_resolve(
