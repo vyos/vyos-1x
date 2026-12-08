@@ -22,6 +22,7 @@ from json import loads
 from jmespath import search
 
 from base_vyostest_shim import VyOSUnitTestSHIM
+from base_vyostest_shim import wrapped_error_regex
 
 from vyos.configsession import ConfigSessionError
 from vyos.ifconfig import Interface
@@ -429,6 +430,58 @@ class VRFTest(VyOSUnitTestSHIM.TestCase):
             self.cli_delete(['interfaces', 'dummy', interface])
             self.cli_delete(base_path + ['name', vrf])
             self.cli_commit()
+
+    def test_delete_vrf_with_references(self):
+        vrf = 'refd'
+        uplink = 'veth7000'
+        peer = 'veth7001'
+        vlan = ['interfaces', 'virtual-ethernet', uplink, 'vif', '100']
+        ntp = ['service', 'ntp', 'vrf']
+        policy_route = ['policy', 'route', 'refd_route']
+        route_map = ['policy', 'route-map', 'refd_source']
+        static_route = ['protocols', 'static', 'route', '10.70.0.0/24']
+        firewall = ['firewall', 'ipv4', 'name', 'refd_filter']
+
+        self._cleanup_interfaces.extend([uplink, peer])
+        paths = [ntp, policy_route, route_map, static_route, firewall]
+        self._cleanup_paths.extend(paths)
+
+        self.cli_set(['interfaces', 'virtual-ethernet', uplink, 'peer-name',
+                      peer])
+        self.cli_set(['interfaces', 'virtual-ethernet', peer, 'peer-name', uplink])
+        self.cli_set(base_path + ['name', vrf, 'table', '7000'])
+        self.cli_set(policy_route + ['rule', '10', 'action', 'accept'])
+        self.cli_set(route_map + ['rule', '10', 'action', 'permit'])
+        self.cli_set(firewall + ['rule', '10', 'action', 'accept'])
+
+        references = [
+            vlan + ['vrf', vrf],
+            ntp + [vrf],
+            policy_route + ['rule', '10', 'set', 'vrf', vrf],
+            route_map + ['rule', '10', 'match', 'source-vrf', vrf],
+            static_route + ['interface', f'{uplink}.100', 'vrf', vrf],
+            firewall + ['rule', '10', 'inbound-interface', 'name', vrf],
+            firewall + ['rule', '10', 'outbound-interface', 'name', vrf],
+        ]
+        for path in references:
+            self.cli_set(path)
+        self.cli_commit()
+
+        self.cli_delete(base_path + ['name', vrf])
+        with self.assertRaises(ConfigSessionError) as err:
+            self.cli_commit()
+        output = str(err.exception)
+        self.assertRegex(output, wrapped_error_regex('still referenced'))
+        for path in references:
+            command = ' '.join(path)
+            with self.subTest(reference=command):
+                self.assertRegex(output, wrapped_error_regex(command))
+
+        for path in paths + [vlan]:
+            self.cli_delete(path)
+        self.cli_commit()
+
+        self.assertFalse(interface_exists(vrf))
 
     def test_vrf_disable_forwarding(self):
         table = '2000'
