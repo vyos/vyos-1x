@@ -232,12 +232,16 @@ def apply(config):
 
     if 'effective' in config:
         remove_config = config.get('effective')
-        # Delete inside interfaces
-        for interface in cgnat.get_det44_interfaces_inside():
-            cgnat.delete_det44_interface_inside(interface)
-        # Delete outside interfaces
-        for interface in cgnat.get_det44_interfaces_outside():
-            cgnat.delete_det44_interface_outside(interface)
+        # Delete only interfaces removed from the configuration
+        effective_ifaces = remove_config.get('interface', {})
+        for interface in effective_ifaces.get('inside', []):
+            if interface not in config['interface']['inside']:
+                vpp_iface_name = vpp_iface_name_transform(interface)
+                cgnat.delete_det44_interface_inside(vpp_iface_name)
+        for interface in effective_ifaces.get('outside', []):
+            if interface not in config['interface']['outside']:
+                vpp_iface_name = vpp_iface_name_transform(interface)
+                cgnat.delete_det44_interface_outside(vpp_iface_name)
         # Delete CGNAT rules
         for rule in config['changed_rules']:
             if rule in remove_config.get('rule', {}):
@@ -263,14 +267,18 @@ def apply(config):
 
     # Add DET44
     cgnat.enable_det44_plugin()
-    # Add inside interfaces
+    # Add configured interfaces that VPP does not list, e.g. after VPP or
+    # the interface was re-created
+    det44_inside = cgnat.get_det44_interfaces_inside()
     for interface in config['interface']['inside']:
         vpp_iface_name = vpp_iface_name_transform(interface)
-        cgnat.add_det44_interface_inside(vpp_iface_name)
-    # Add outside interfaces
+        if cgnat.vpp.get_sw_if_index(vpp_iface_name) not in det44_inside:
+            cgnat.add_det44_interface_inside(vpp_iface_name)
+    det44_outside = cgnat.get_det44_interfaces_outside()
     for interface in config['interface']['outside']:
         vpp_iface_name = vpp_iface_name_transform(interface)
-        cgnat.add_det44_interface_outside(vpp_iface_name)
+        if cgnat.vpp.get_sw_if_index(vpp_iface_name) not in det44_outside:
+            cgnat.add_det44_interface_outside(vpp_iface_name)
     # Add CGNAT rules
     for rule in config['changed_rules']:
         if rule in config.get('rule', {}):

@@ -1284,6 +1284,29 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         self.assertIn(f'tcp transitory timeout: {timeout_tcp_trans}sec', out)
         self.assertIn(f'icmp timeout: {timeout_icmp}sec', out)
 
+        # Add a second inside interface
+        self.cli_set(interfaces_path + ['loopback', 'vpplo11'])
+        self.cli_set(base_cgnat + ['interface', 'inside', 'vpplo11'])
+        self.cli_commit()
+
+        _, out = rc_cmd('sudo vppctl show det44 interfaces')
+        self.assertIn('loop11 in', out)
+        self.assertIn(f'{iface_inside} in', out)
+        self.assertIn(f'{iface_out} out', out)
+        # header + 2 inside + outside
+        self.assertEqual(len(out.split('\n')), 4)
+
+        # Remove the second inside interface from CGNAT
+        self.cli_delete(base_cgnat + ['interface', 'inside', 'vpplo11'])
+        self.cli_commit()
+
+        _, out = rc_cmd('sudo vppctl show det44 interfaces')
+        self.assertNotIn('loop11', out)
+        self.assertIn(f'{iface_inside} in', out)
+        self.assertIn(f'{iface_out} out', out)
+        # header + inside + outside
+        self.assertEqual(len(out.split('\n')), 3)
+
     def test_13_2_vpp_cgnat_bond_with_vifs(self):
         base_cgnat = base_path + ['nat', 'cgnat']
         base_bond = interfaces_path + ['bonding']
