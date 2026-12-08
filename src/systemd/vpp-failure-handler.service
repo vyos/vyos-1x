@@ -7,3 +7,4 @@ User=root
 Group=vyattacfg
 UMask=0002
 ExecStart=/usr/bin/python3 /usr/libexec/vyos/reset_section.py vpp --reload
+ExecStopPost=/usr/bin/rm -f /run/vpp-failure-handler
