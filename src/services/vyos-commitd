@@ -15,16 +15,13 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #
 #
-import os
+import os  # noqa: I001
 import sys
 import grp
-import json
 import signal
 import socket
-import typing
 import logging
 import traceback
-import importlib.util
 import io
 from contextlib import redirect_stdout
 from dataclasses import dataclass
@@ -38,17 +35,18 @@ import tomli
 from google.protobuf.json_format import MessageToDict
 from google.protobuf.json_format import ParseDict
 
-from vyos.defaults import directories
 from vyos.utils.boot import boot_configuration_complete
 from vyos.configsource import ConfigSourceCache
 from vyos.configsource import ConfigSourceError
 from vyos.configdiff import get_commit_scripts
 from vyos.config import Config
+from vyos.configdep import clear_dependents
 from vyos.configdep import clear_dependents_initial
 from vyos.frrender import FRRender
 from vyos.frrender import frr_render_lock
 from vyos.frrender import get_frrender_dict
 from vyos import ConfigError
+from vyos.configmanager import ConfigManager
 
 from vyos.proto import vycall_pb2
 
@@ -81,7 +79,6 @@ class Session:
     dry_run: bool = False
     atomic: bool = False
     background: bool = False
-    config: Config = None
     init: Status = None
     calls: list[Call] = field(default_factory=list)
 
@@ -97,9 +94,8 @@ class ServerConf:
     session_cache: str = ''
 
 
+# globals
 server_conf = None
-SOCKET_PATH = None
-conf_mode_scripts = None
 frr = None
 
 CFG_GROUP = 'vyattacfg'
@@ -118,56 +114,8 @@ else:
     logger.setLevel(logging.INFO)
 
 
-vyos_conf_scripts_dir = directories['conf_mode']
-commitd_include_file = os.path.join(directories['data'], 'configd-include.json')
-
-
 def key_name_from_file_name(f):
     return os.path.splitext(f)[0]
-
-
-def module_name_from_key(k):
-    return k.replace('-', '_')
-
-
-def path_from_file_name(f):
-    return os.path.join(vyos_conf_scripts_dir, f)
-
-
-def load_conf_mode_scripts():
-    with open(commitd_include_file) as f:
-        try:
-            include = json.load(f)
-        except OSError as e:
-            logger.critical(f'configd include file error: {e}')
-            sys.exit(1)
-        except json.JSONDecodeError as e:
-            logger.critical(f'JSON load error: {e}')
-            sys.exit(1)
-
-    # import conf_mode scripts
-    (_, _, filenames) = next(iter(os.walk(vyos_conf_scripts_dir)))
-    filenames.sort()
-
-    # this is redundant, as all scripts are currently in the include file;
-    # leave it as an inexpensive check for future changes
-    load_filenames = [f for f in filenames if f in include]
-    imports = [key_name_from_file_name(f) for f in load_filenames]
-    module_names = [module_name_from_key(k) for k in imports]
-    paths = [path_from_file_name(f) for f in load_filenames]
-    to_load = list(zip(module_names, paths))
-
-    modules = []
-
-    for x in to_load:
-        spec = importlib.util.spec_from_file_location(x[0], x[1])
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        modules.append(module)
-
-    scripts = dict(zip(imports, modules))
-
-    return scripts
 
 
 def get_session_out(session: Session) -> str:
@@ -196,7 +144,7 @@ def msg_to_commit_data(msg: vycall_pb2.Commit) -> Session:
     # wrap in dataclasses
     session = Session(**d)
     session.init = Status(**session.init) if session.init else None
-    session.calls = list(map(lambda x: Call(**x), session.calls))
+    session.calls = list(map(lambda x: Call(**x), session.calls))  # noqa: C417
     for call in session.calls:
         call.reply = Status(**call.reply) if call.reply else None
 
@@ -215,7 +163,7 @@ def commit_data_to_msg(obj: Session) -> vycall_pb2.Commit:
     return msg
 
 
-def initialization(session: Session) -> Session:
+def initialization(config_manager: ConfigManager, session: Session) -> Session:
     running_cache = os.path.join(server_conf.session_dir, server_conf.running_cache)
     session_cache = os.path.join(server_conf.session_dir, server_conf.session_cache)
     try:
@@ -225,8 +173,9 @@ def initialization(session: Session) -> Session:
         )
     except ConfigSourceError as e:
         fail_msg = f'Failed to read config caches: {e}'
-        logger.critical(fail_msg)
         session.set_init(False, fail_msg)
+        config_manager.set_config(None)
+        logger.critical(fail_msg)
         return session
 
     session.set_init(True, '')
@@ -245,49 +194,53 @@ def initialization(session: Session) -> Session:
     if session.user:
         os.environ['USER'] = session.user
 
-    dependent_func: dict[str, list[typing.Callable]] = {}
-    setattr(config, 'dependent_func', dependent_func)
-
     commit_scripts = get_commit_scripts(config)
     logger.debug(f'commit_scripts: {commit_scripts}')
 
     scripts_called = []
-    setattr(config, 'scripts_called', scripts_called)
+    config.scripts_called = scripts_called
 
     dry_run = session.dry_run
     config.set_bool_attr('dry_run', dry_run)
     logger.debug(f'commit dry_run is {dry_run}')
 
-    session.config = config
+    config_manager.set_config(config)
 
     return session
 
 
-def run_script(script_name: str, config: Config, args: list) -> tuple[bool, str]:
+def run_script(
+    config_manager: ConfigManager, script_name: str, args: list
+) -> tuple[bool, str]:
     # pylint: disable=broad-exception-caught
 
-    script = conf_mode_scripts[script_name]
-    script.argv = args
+    config = config_manager.config
+
     config.set_level([])
     dry_run = config.get_bool_attr('dry_run')
+
     try:
-        c = script.get_config(config)
-        script.verify(c)
+        c = config_manager.get_config(script_name, args)
+        config_manager.verify(script_name, c)
         if not dry_run:
-            script.generate(c)
-            script.apply(c)
+            config_manager.generate(script_name, c)
+            config_manager.apply(script_name, c)
         else:
-            if hasattr(script, 'call_dependents'):
-                script.call_dependents()
+            config_manager.call_dependents(script_name)
+
     except ConfigError as e:
         logger.error(e)
         return False, str(e)
-    except Exception:
+    except Exception:  # noqa: BLE001
         tb = traceback.format_exc()
         logger.error(tb)
         return False, tb
 
     return True, ''
+
+
+def should_render_frr(config) -> bool:
+    return not getattr(config, 'frr_commit_failed', False)
 
 
 def call_frr_render(frr, config):
@@ -305,7 +258,7 @@ def call_frr_render(frr, config):
         except ConfigError as e:
             logger.error(e)
             return False, str(e)
-        except Exception:
+        except Exception:  # noqa: BLE001
             tb = traceback.format_exc()
             logger.error(tb)
             return False, tb
@@ -323,18 +276,23 @@ def call_frr_render(frr, config):
     return result, out
 
 
-def process_call_data(call: Call, config: Config, last: bool = False) -> None:
+def process_call_data(
+    config_manager: ConfigManager, call: Call, last: bool = False
+) -> None:
     # pylint: disable=too-many-locals
 
     script_name = key_name_from_file_name(call.script_name)
+    include_list = list(config_manager.components)
 
-    if script_name not in conf_mode_scripts:
+    if script_name not in include_list:
         fail_msg = f'No such script: {call.script_name}'
         logger.critical(fail_msg)
         call.set_reply(False, fail_msg)
         return
 
-    config.dependency_list.clear()
+    config = config_manager.config
+
+    clear_dependents(config)
     clear_dependents_initial()
 
     tag_value = call.tag_value if call.tag_value is not None else ''
@@ -349,7 +307,7 @@ def process_call_data(call: Call, config: Config, last: bool = False) -> None:
     scripts_called.append(script_record)
 
     with redirect_stdout(io.StringIO()) as o:
-        success, err_out = run_script(script_name, config, args)
+        success, err_out = run_script(config_manager, script_name, args)
     amb_out = o.getvalue()
     o.close()
 
@@ -357,39 +315,51 @@ def process_call_data(call: Call, config: Config, last: bool = False) -> None:
 
     logger.info(f'[{script_name}] {out}')
 
+    # Only a failed FRR script must block the shared FRR render: its rejected
+    # config is still in the session tree. Other nodes failing must not keep
+    # the committed routing config out of FRR.
+    if not success:
+        # restore effective paths in auxiliary config for use by, e.g.,
+        # call_frr_render
+        config_manager.update_stable_config(script_name, tag_value, args)
+
+        module = config_manager.components[script_name].module
+        if hasattr(module, 'get_frrender_dict'):
+            config.frr_commit_failed = True
+
     if last:
         scripts_called = getattr(config, 'scripts_called', [])
         logger.debug(f'scripts_called: {scripts_called}')
 
-    if last and success:
-        s, o = call_frr_render(frr, config)
-        success = s
-        out = out + o
+        if should_render_frr(config):
+            frr_config = config_manager.get_stable_config()
+            s, o = call_frr_render(frr, frr_config)
+            success = success and s
+            out = out + o
 
     call.set_reply(success, out)
 
 
-def process_session_data(session: Session) -> Session:
+def process_session_data(config_manager: ConfigManager, session: Session) -> Session:
     if session.init is None or not session.init.success:
         return session
 
-    config = session.config
     len_calls = len(session.calls)
     for index, call in enumerate(session.calls):
-        process_call_data(call, config, last=len_calls == index + 1)
+        process_call_data(config_manager, call, last=len_calls == index + 1)
 
     return session
 
 
-def read_message(msg: bytes) -> Session:
+def read_message(config_manager: ConfigManager, msg: bytes) -> Session:
     """Read message into Session instance"""
 
     message = vycall_pb2.Commit()  # pylint: disable=no-member
     message.ParseFromString(msg)
     session = msg_to_commit_data(message)
 
-    session = initialization(session)
-    session = process_session_data(session)
+    session = initialization(config_manager, session)
+    session = process_session_data(config_manager, session)
 
     write_stdout_log(script_stdout_log, session)
 
@@ -419,7 +389,7 @@ def load_server_conf() -> ServerConf:
         with open(vyconfd_conf, 'rb') as f:
             vyconfd_conf_d = tomli.load(f)
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         logger.critical(f'Failed to open the vyconfd.conf file {vyconfd_conf}: {e}')
         sys.exit(1)
 
@@ -434,13 +404,6 @@ def load_server_conf() -> ServerConf:
     return conf
 
 
-def remove_if_exists(f: str):
-    try:
-        os.unlink(f)
-    except FileNotFoundError:
-        pass
-
-
 def sig_handler(_signum, _frame):
     logger.info('stopping server')
     raise KeyboardInterrupt
@@ -450,8 +413,6 @@ def run_server():
     # pylint: disable=global-statement
 
     global server_conf
-    global SOCKET_PATH
-    global conf_mode_scripts
     global frr
 
     signal.signal(signal.SIGTERM, sig_handler)
@@ -461,16 +422,18 @@ def run_server():
 
     server_conf = load_server_conf()
     SOCKET_PATH = server_conf.commitd_socket
-    conf_mode_scripts = load_conf_mode_scripts()
 
     cfg_group = grp.getgrnam(CFG_GROUP)
     os.setgid(cfg_group.gr_gid)
 
     server_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 
-    remove_if_exists(SOCKET_PATH)
+    Path(SOCKET_PATH).unlink(missing_ok=True)
     server_socket.bind(SOCKET_PATH)
     Path(SOCKET_PATH).chmod(0o775)
+
+    # init ConfigManager; caching off pending use
+    config_manager = ConfigManager(cache_config=False)
 
     # We only need one long-lived instance of FRRender
     frr = FRRender()
@@ -492,7 +455,7 @@ def run_server():
                 # receive data
                 data = conn.recv(length)
 
-                session = read_message(data)
+                session = read_message(config_manager, data)
                 reply = write_reply(session)
                 conn.sendall(reply)
 
