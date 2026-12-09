@@ -317,6 +317,7 @@ def get_config(config=None):
         eth_ifaces_persist: dict[str, dict[str, str]] = persist_config.read(
             'eth_ifaces', {}
         )
+        restore_ethernet: list[str] = persist_config.read('restore_ethernet', [])
 
     if config:
         conf = config
@@ -359,6 +360,15 @@ def get_config(config=None):
             # add an interface to a list of interfaces that need
             # to be reinitialized after the commit
             set_dependents('ethernet', conf, removed_iface)
+
+    # NICs added by a commit that failed: they are back in the kernel, but
+    # their 'interfaces ethernet' configuration was never applied again
+    if handler_removes_vpp:
+        for iface in restore_ethernet:
+            if iface in (tmp or []):
+                continue
+            if conf.exists(['interfaces', 'ethernet', iface]):
+                set_dependents('ethernet', conf, iface)
 
     # Get interfaces that should be used in PPPoE for control-plane integration
     pppoe_ifaces = conf.get_config_dict(
@@ -1054,6 +1064,25 @@ def apply(config):
             # Requested before the interfaces are restored, so that an error
             # there cannot prevent it
             restart = _start_failure_handler(config)
+            if restart:
+                # NICs new in this commit go back to the kernel without their
+                # 'interfaces ethernet' configuration. Save their names, so
+                # the failure handler applies it again (see get_config())
+                effective_ifaces = config['effective']['settings']['interface']
+                try:
+                    with JSONStorage('vpp_conf') as persist_config:
+                        persist_config.write(
+                            'restore_ethernet',
+                            [
+                                iface
+                                for iface in config['settings']['interface']
+                                if iface not in effective_ifaces
+                            ],
+                        )
+                except Exception as storage_error:  # pylint: disable=broad-exception-caught
+                    vpp_log.warning(
+                        f'Cannot store interfaces to restore: {storage_error}'
+                    )
             for iface, iface_config in config['settings']['interface'].items():
                 initialize_interface(
                     iface, iface_config['driver'], config['persist_config'][iface]
