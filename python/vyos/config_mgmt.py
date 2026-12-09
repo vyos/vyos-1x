@@ -47,6 +47,7 @@ from vyos.version import get_full_version_data
 from vyos.utils.io import ask_yes_no
 from vyos.utils.io import catch_broken_pipe
 from vyos.utils.boot import boot_configuration_complete
+from vyos.utils.commit import wait_for_commit_lock
 from vyos.utils.backend import vyconf_backend
 from vyos.utils.process import is_systemd_service_active
 from vyos.utils.process import rc_cmd
@@ -289,6 +290,11 @@ Proceed ?"""
         """Do not reboot/reload to saved/completed config following 'commit-confirm'.
         Update commit log and archive.
         """
+        # the timer stays active while its rollback runs
+        if is_systemd_service_active(f'{timer_name}.service'):
+            msg = 'Confirm time has expired, the rollback is in progress'
+            return msg, 1
+
         if not is_systemd_service_active(f'{timer_name}.timer'):
             msg = 'No confirm pending'
             return msg, 0
@@ -335,6 +341,10 @@ Proceed ?"""
         # commits under commit-confirm are not added to revision list unless
         # confirmed, hence a soft revert is to revision 0
         revert_ct = self.get_config_tree_revision(0)
+
+        # the commit that armed the timer may still hold the commit lock
+        # (later post-commit hooks), as may a commit from another session
+        wait_for_commit_lock()
 
         message = '[commit-confirm] Reverting to previous config now'
         os.system('wall -n ' + message)
