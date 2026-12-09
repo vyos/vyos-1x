@@ -75,7 +75,7 @@ service_name = 'vpp'
 failure_handler = 'vpp-failure-handler.service'
 service_conf = Path(f'/run/vpp/{service_name}.conf')
 systemd_override = '/run/systemd/system/vpp.service.d/10-override.conf'
-# Marker present while the failure handler's commit deletes 'vpp'
+# Marker present while the failure handler commits
 failure_handler_marker = Path(vpp_failure_handler_marker)
 
 try:
@@ -326,10 +326,13 @@ def get_config(config=None):
     base = ['vpp']
     base_settings = ['vpp', 'settings']
 
+    # The first of the failure handler's two commits: it deletes 'vpp'
+    handler_removes_vpp = failure_handler_marker.exists() and not conf.exists(base)
+
     # Re-run the Prometheus config when per-node counters change, but not
-    # during the failure handler's reset: the exporter's verify would fail its
-    # delete commit, and systemd restarts the exporter along with VPP anyway
-    if not failure_handler_marker.exists() and is_node_changed(
+    # when the failure handler deletes 'vpp': the exporter's verify would fail
+    # that commit, and systemd restarts the exporter along with VPP anyway
+    if not handler_removes_vpp and is_node_changed(
         conf,
         base_settings + ['resource-allocation', 'memory', 'stats', 'per-node-counters'],
     ):
@@ -839,9 +842,10 @@ def _start_failure_handler(config) -> bool:
         config (dict): VPP configuration of this commit
 
     Returns:
-        bool: True if systemd accepted the request, False if there is no
-            previous configuration, the handler is already running, or the
-            request was refused (e.g. the unit is masked)
+        bool: True if the handler is queued or systemd accepted the
+            request, False if there is no previous configuration, this is
+            the handler's own commit, or the request was refused (e.g. the
+            unit is masked)
     """
     # At boot there is no previous configuration to go back to
     if not boot_configuration_complete():
@@ -850,6 +854,8 @@ def _start_failure_handler(config) -> bool:
     if 'effective' not in config:
         return False
     # The handler's own commit failed; starting it again would loop
+    if failure_handler_marker.exists():
+        return False
     try:
         state = cmdl(
             ['systemctl', 'show', '--value', '-p', 'ActiveState', failure_handler]
@@ -857,8 +863,10 @@ def _start_failure_handler(config) -> bool:
     except OSError:
         # systemd could not be queried; do not let that skip the rollback
         return False
+    # Already queued, e.g. by OnFailure= of vpp.service when VPP failed to
+    # start in this commit; it waits for this commit to end
     if state in ('active', 'activating'):
-        return False
+        return True
     # --no-block: the handler waits for this commit, which holds the lock.
     # Non-zero if systemd could not queue the start
     return call(f'systemctl start --no-block {failure_handler}') == 0
