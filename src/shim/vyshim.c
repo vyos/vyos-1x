@@ -90,6 +90,12 @@ int main(int argc, char* argv[])
     int init_timeout = 0;
     int last = 0;
 
+    // Only queue messages on a completed connection, so a send to an absent
+    // daemon times out instead of blocking forever, and never hang on exit
+    int immediate = 1, linger = 0;
+    zmq_setsockopt(requester, ZMQ_IMMEDIATE, &immediate, sizeof(immediate));
+    zmq_setsockopt(requester, ZMQ_LINGER, &linger, sizeof(linger));
+
     debug_print("Connecting to vyos-configd ...\n");
     zmq_connect(requester, SOCKET_PATH);
 
