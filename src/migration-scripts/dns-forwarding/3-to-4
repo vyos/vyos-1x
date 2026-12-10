@@ -20,6 +20,7 @@ from vyos.configtree import ConfigTree
 
 base = ['service', 'dns', 'forwarding', 'domain']
 
+
 def migrate(config: ConfigTree) -> None:
     if not config.exists(base):
         # Nothing to do
@@ -27,5 +28,9 @@ def migrate(config: ConfigTree) -> None:
 
     for domain in config.list_nodes(base):
         if config.exists(base + [domain, 'server']):
-            config.copy(base + [domain, 'server'], base + [domain, 'name-server'])
+            values = config.return_values(base + [domain, 'server'])
+            config.create_node(base + [domain, 'name-server'])
+            config.set_tag(base + [domain, 'name-server'])
+            for v in values:
+                config.create_node(base + [domain, 'name-server'] + [v])
             config.delete(base + [domain, 'server'])
