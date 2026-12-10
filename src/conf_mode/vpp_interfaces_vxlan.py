@@ -140,7 +140,9 @@ def verify(config):
         # in use.
         vxlan_overhead += 20
 
-    ifaces_with_ip = get_interfaces_by_ip(source_address)
+    # The source interface may be in a VRF - search all of them, like
+    # verify_vpp_tunnel_source_address() does
+    ifaces_with_ip = get_interfaces_by_ip(source_address, include_vrf=True)
     vpp_ifaces = config['vpp_ether_vif_ifaces']
     matching_iface = next((iface for iface in ifaces_with_ip if iface in vpp_ifaces))
 

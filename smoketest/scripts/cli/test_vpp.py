@@ -439,6 +439,26 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         self.assertTrue(os.path.isdir(f'/sys/class/net/{interface_vxlan}'))
         self.assertEqual(address, current_address)
 
+        # Move the source interface into a VRF, change the tunnel so it is verified
+        # Commit should pass, the source address is found in the VRF
+        vxlan_vrf = 'vxsmoke'
+        self.cli_set(['vrf', 'name', vxlan_vrf, 'table', '2023'])
+        self.cli_set(
+            ['interfaces', 'ethernet', interface, 'vif', vni, 'vrf', vxlan_vrf]
+        )
+        self.cli_set(vxlan_path + [interface_vxlan, 'description', 'source in VRF'])
+        self.cli_commit()
+
+        # Check that the tunnel is still there
+        _, out = rc_cmd('sudo vppctl show vxlan tunnel')
+        self.assertIn(required_str, out)
+
+        # Move the source interface back to the default VRF
+        self.cli_delete(['interfaces', 'ethernet', interface, 'vif', vni, 'vrf'])
+        self.cli_delete(['vrf', 'name', vxlan_vrf])
+        self.cli_delete(vxlan_path + [interface_vxlan, 'description'])
+        self.cli_commit()
+
         # change vpp settings
         self.cli_set(base_path + ['settings', 'poll-sleep-usec', '5'])
         self.cli_commit()

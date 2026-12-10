@@ -24,6 +24,14 @@ class TestVyOSUtilsNetwork(TestCase):
         self.assertTrue(vyos.utils.network.is_addr_assigned('127.0.0.1'))
         self.assertTrue(vyos.utils.network.is_addr_assigned('::1'))
         self.assertFalse(vyos.utils.network.is_addr_assigned('127.251.255.123'))
+        # a prefix is not a single address, also not with nonlocal bind
+        with self.assertRaises(ValueError):
+            vyos.utils.network.is_addr_assigned('127.0.0.1/8')
+        with patch('vyos.utils.system.sysctl_read', return_value='1'):
+            with self.assertRaises(ValueError):
+                vyos.utils.network.is_addr_assigned(
+                    '192.0.2.99/24', allow_nonlocal=True
+                )
 
     def test_is_addr_assigned_zone_index(self):
         # a zone index restricts the lookup to the named interface
