@@ -131,6 +131,9 @@ int main(int argc, char* argv[])
 
     // if initial communication failed, pass through execution of script
     if (init_timeout) {
+        zmq_close(requester);
+        zmq_ctx_destroy(context);
+
         int ret = pass_through(argv, ex_index);
         // The conf-mode scripts do not render FRR, only the daemon does -
         // without this the FRR reload of this commit is silently skipped
