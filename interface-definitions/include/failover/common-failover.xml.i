@@ -38,7 +38,7 @@
           </constraint>
         </properties>
         <children>
-          #include <include/interface/dependent-warning-vrf.xml.i>
+          #include <include/interface/vrf.xml.i>
           #include <include/generic-interface.xml.i>
         </children>
       </tagNode>
