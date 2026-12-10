@@ -437,6 +437,7 @@ class VRFTest(VyOSUnitTestSHIM.TestCase):
         dummy = 'dum7000'
         self._cleanup_paths.extend([
             ['interfaces', 'dummy', dummy],
+            ['service', 'ntp', 'vrf'],
             ['policy', 'route', 'refd_route'],
             ['protocols', 'static', 'route', '10.70.0.0/24'],
         ])
