@@ -219,24 +219,15 @@ int initialization(void* Requester, char* pid_val)
     double time_diff;
 
     char *sudo_user = getenv("SUDO_USER");
-    if (!sudo_user) {
-        char nobody[] = "nobody";
-        sudo_user = nobody;
-    }
+    if (!sudo_user) sudo_user = "nobody";
     debug_print("sudo_user is %s\n", sudo_user);
 
     char *temp_config_dir = getenv("VYATTA_TEMP_CONFIG_DIR");
-    if (!temp_config_dir) {
-        char none[] = "";
-        temp_config_dir = none;
-    }
+    if (!temp_config_dir) temp_config_dir = "";
     debug_print("temp_config_dir is %s\n", temp_config_dir);
 
     char *changes_only_dir = getenv("VYATTA_CHANGES_ONLY_DIR");
-    if (!changes_only_dir) {
-        char none[] = "";
-        changes_only_dir = none;
-    }
+    if (!changes_only_dir) changes_only_dir = "";
     debug_print("changes_only_dir is %s\n", changes_only_dir);
 
     debug_print("Sending init announcement\n");
