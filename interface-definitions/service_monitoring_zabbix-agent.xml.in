@@ -202,7 +202,7 @@
                 </properties>
                 <defaultValue>3</defaultValue>
               </leafNode>
-              #include <include/interface/vrf.xml.i>
+              #include <include/interface/dependent-warning-vrf.xml.i>
             </children>
           </node>
         </children>

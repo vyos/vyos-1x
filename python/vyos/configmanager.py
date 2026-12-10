@@ -48,6 +48,13 @@ debug = False
 
 _ = LOG.setLevel(logging.DEBUG) if debug else LOG.setLevel(logging.INFO)
 
+# Dependency kinds checked on commit, with an optional rewrite of removed
+# values into the form references use (e.g. vif 100 -> eth0.100)
+RDEP_KINDS = {
+    'interface': concatenate_vif,
+    'vrf': None,
+}
+
 
 @dataclass
 class ConfigDictCache:
@@ -138,6 +145,10 @@ class ConfigManager:
         self.init_rdep()
 
     def init_rdep(self):
+        for kind, post_process in RDEP_KINDS.items():
+            self.init_rdep_of_kind(kind, post_process)
+
+    def init_rdep_of_kind(self, kind: str, post_process=None):
         # pylint: disable=too-many-locals,too-many-branches
         """
         Schema definition for reverse dependency alert:
@@ -146,8 +157,7 @@ class ConfigManager:
             "error" | "warning"
         }
 
-        We are currently only considering reverse dependencies for type
-        (kind) 'interface'. Extension for other kinds may be added here.
+        Reverse dependencies are checked for the kinds in RDEP_KINDS.
 
         The reference tree utils return data of the form outlined below. In
         all cases, the input path is a reference tree path, and consequently
@@ -156,24 +166,26 @@ class ConfigManager:
         paths.
 
         removed_dependency_value_paths: list[tuple[list(values), path]]
-        are the values for each path defined by the XML paths of kind
-        'interface', which are to be removed in the current commit session.
+        are the values for each path defined by the XML paths of the given
+        kind, which are to be removed in the current commit session.
 
         dependent_value_paths: dict[alert: list[tuple[list(values), path]]]
         are the (values, path) defined by all XML dependency annotations
         existing in the session tree, indexed by alert type.
 
-        The dependent_value_paths are cross-referenced with the interface
-        values scheduled for deletion in removed_dependency_value_paths, and
+        The dependent_value_paths are cross-referenced with the values
+        scheduled for deletion in removed_dependency_value_paths, and
         the corresponding alert raised in the configmanager verify stage.
         """
         removed_dependency_value_paths = removed_dependency_value_paths_of_kind(
-            'interface', self.reference_tree, self.session_config, self.diff_tree
+            kind, self.reference_tree, self.session_config, self.diff_tree
         )
 
-        removed_dependency_value_paths, orig_value = concatenate_vif(
-            self.reference_tree, removed_dependency_value_paths
-        )
+        orig_value = {}
+        if post_process is not None:
+            removed_dependency_value_paths, orig_value = post_process(
+                self.reference_tree, removed_dependency_value_paths
+            )
 
         LOG.debug(f'removed_dependency_value_paths: {removed_dependency_value_paths}')
 
@@ -181,7 +193,7 @@ class ConfigManager:
             return
 
         dependent_value_paths = dependent_value_paths_of_kind(
-            'interface', self.reference_tree, self.session_config
+            kind, self.reference_tree, self.session_config
         )
 
         LOG.debug(f'dependent_value_paths: {dependent_value_paths}')

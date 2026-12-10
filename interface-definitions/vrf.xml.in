@@ -21,6 +21,7 @@
             <format>txt</format>
             <description>VRF instance name</description>
           </valueHelp>
+          <kind>vrf</kind>
         </properties>
         <children>
           #include <include/generic-description.xml.i>

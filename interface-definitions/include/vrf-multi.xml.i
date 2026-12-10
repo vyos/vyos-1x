@@ -16,6 +16,7 @@
     </valueHelp>
     #include <include/constraint/vrf.xml.i>
     <multi/>
+    <dependency kind="vrf" alert="error"/>
   </properties>
   <defaultValue>default</defaultValue>
 </leafNode>
