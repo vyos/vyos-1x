@@ -27,8 +27,6 @@
 #include <stdint.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <errno.h>
-#include <syslog.h>
 #include <zmq.h>
 #include "mkjson.h"
 
@@ -47,21 +45,7 @@
 #define debug_call(f) \
     do { if (DEBUG_ON) f; } while (0)
 
-#define SOCKET_FILE "/run/vyos-configd.sock"
-#define SOCKET_PATH "ipc://" SOCKET_FILE
-
-/*
- * Deciding whether vyos-configd is available must not depend on how quickly
- * its Python thread is scheduled (T9762). The ZMQ connection itself is set up
- * by libzmq's I/O thread inside the daemon, independent of the GIL, so:
- *  - CONNECT_TIMEOUT_MS bounds the wait for a listening daemon; a missing or
- *    stale socket fails here.
- *  - REPLY_TIMEOUT_MS bounds the wait for the init reply of a daemon which is
- *    listening, and is generous - a busy or descheduled daemon is not a
- *    missing daemon.
- */
-#define CONNECT_TIMEOUT_MS 1000
-#define REPLY_TIMEOUT_MS   30000
+#define SOCKET_PATH "ipc:///run/vyos-configd.sock"
 
 #define GET_ACTIVE "cli-shell-api --show-active-only --show-show-defaults --show-ignore-edit showConfig"
 #define GET_SESSION "cli-shell-api --show-working-only --show-show-defaults --show-ignore-edit showConfig"
@@ -80,9 +64,13 @@ enum {
     ERROR_COMMIT_APPLY = 1 << 4
 };
 
+volatile int init_alarm = 0;
+volatile int timeout = 0;
+
 int initialization(void *, char *);
 int pass_through(char **, int);
 int frr_render(char *);
+void timer_handler(int);
 void leave_hint(char *);
 
 double get_posix_clock_time(void);
@@ -101,15 +89,6 @@ int main(int argc, char* argv[])
     int ex_index;
     int init_timeout = 0;
     int last = 0;
-
-    // Only queue messages on a completed connection, so a send to an absent
-    // daemon times out instead of blocking forever, and never hang on exit
-    int immediate = 1, linger = 0;
-    int snd_timeout = CONNECT_TIMEOUT_MS, rcv_timeout = REPLY_TIMEOUT_MS;
-    zmq_setsockopt(requester, ZMQ_IMMEDIATE, &immediate, sizeof(immediate));
-    zmq_setsockopt(requester, ZMQ_LINGER, &linger, sizeof(linger));
-    zmq_setsockopt(requester, ZMQ_SNDTIMEO, &snd_timeout, sizeof(snd_timeout));
-    zmq_setsockopt(requester, ZMQ_RCVTIMEO, &rcv_timeout, sizeof(rcv_timeout));
 
     debug_print("Connecting to vyos-configd ...\n");
     zmq_connect(requester, SOCKET_PATH);
@@ -146,8 +125,6 @@ int main(int argc, char* argv[])
 
     // if initial communication failed, pass through execution of script
     if (init_timeout) {
-        zmq_close(requester);
-        zmq_ctx_destroy(context);
         int ret = pass_through(argv, ex_index);
         // The conf-mode scripts do not render FRR, only the daemon does -
         // without this the FRR reload of this commit is silently skipped
@@ -225,60 +202,70 @@ int initialization(void* Requester, char* pid_val)
 
     char buffer[16];
 
+    struct sigaction sa;
+    struct itimerval timer, none_timer;
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = &timer_handler;
+    sigaction(SIGALRM, &sa, NULL);
+
+    timer.it_value.tv_sec = 0;
+    timer.it_value.tv_usec = 10000;
+    timer.it_interval.tv_sec = timer.it_interval.tv_usec = 0;
+    none_timer.it_value.tv_sec = none_timer.it_value.tv_usec = 0;
+    none_timer.it_interval.tv_sec = none_timer.it_interval.tv_usec = 0;
+
     double prev_time_value, time_value;
     double time_diff;
 
-    const char *sudo_user = getenv("SUDO_USER");
-    if (!sudo_user) sudo_user = "nobody";
+    char *sudo_user = getenv("SUDO_USER");
+    if (!sudo_user) {
+        char nobody[] = "nobody";
+        sudo_user = nobody;
+    }
     debug_print("sudo_user is %s\n", sudo_user);
 
-    const char *temp_config_dir = getenv("VYATTA_TEMP_CONFIG_DIR");
-    if (!temp_config_dir) temp_config_dir = "";
+    char *temp_config_dir = getenv("VYATTA_TEMP_CONFIG_DIR");
+    if (!temp_config_dir) {
+        char none[] = "";
+        temp_config_dir = none;
+    }
     debug_print("temp_config_dir is %s\n", temp_config_dir);
 
-    const char *changes_only_dir = getenv("VYATTA_CHANGES_ONLY_DIR");
-    if (!changes_only_dir) changes_only_dir = "";
-    debug_print("changes_only_dir is %s\n", changes_only_dir);
-
-    // Daemon stopped cleanly: its socket is gone, do not wait at all
-    if (access(SOCKET_FILE, F_OK) == -1) {
-        syslog(LOG_WARNING, "vyos-configd socket %s missing, "
-               "running conf-mode scripts directly", SOCKET_FILE);
-        return -1;
+    char *changes_only_dir = getenv("VYATTA_CHANGES_ONLY_DIR");
+    if (!changes_only_dir) {
+        char none[] = "";
+        changes_only_dir = none;
     }
+    debug_print("changes_only_dir is %s\n", changes_only_dir);
 
     debug_print("Sending init announcement\n");
     char *init_announce = mkjson(MKJSON_OBJ, 1,
                                  MKJSON_STRING, "type", "init");
 
-    debug_call(prev_time_value = get_posix_clock_time());
+    // check for timeout on initial contact
+    while (!init_alarm) {
+        debug_call(prev_time_value = get_posix_clock_time());
 
-    const char *stage = NULL;
-    int stage_ms = 0, err = 0;
+        setitimer(ITIMER_REAL, &timer, NULL);
 
-    if (zmq_send(Requester, init_announce, strlen(init_announce), 0) == -1) {
-        err = errno;
-        stage = "accept a connection";
-        stage_ms = CONNECT_TIMEOUT_MS;
-    } else if (zmq_recv(Requester, buffer, sizeof(buffer), 0) == -1) {
-        err = errno;
-        stage = "answer";
-        stage_ms = REPLY_TIMEOUT_MS;
+        zmq_send(Requester, init_announce, strlen(init_announce), 0);
+        zmq_recv(Requester, buffer, 16, 0);
+
+        setitimer(ITIMER_REAL, &none_timer, &timer);
+
+        debug_call(time_value = get_posix_clock_time());
+
+        debug_print("Received init receipt\n");
+        debug_call(time_diff = time_value - prev_time_value);
+        debug_print("time elapse %f\n", time_diff);
+
+        break;
     }
+
     free(init_announce);
 
-    if (stage) {
-        // Not silent: a fallback changes how this commit is applied
-        syslog(LOG_WARNING, "vyos-configd did not %s within %d ms (%s), "
-               "running conf-mode scripts directly",
-               stage, stage_ms, zmq_strerror(err));
-        return -1;
-    }
-
-    debug_call(time_value = get_posix_clock_time());
-    debug_print("Received init receipt\n");
-    debug_call(time_diff = time_value - prev_time_value);
-    debug_print("time elapse %f\n", time_diff);
+    if (timeout) return -1;
 
     FILE *fp_a = popen(GET_ACTIVE, "r");
     getdelim(&active_str, &active_len, '\0', fp_a);
@@ -412,6 +399,15 @@ int frr_render(char *pid_val)
     leave_hint(pid_val);
 
     return -1;
+}
+
+void timer_handler(int signum)
+{
+    debug_print("timer_handler invoked\n");
+    timeout = 1;
+    init_alarm = 1;
+
+    return;
 }
 
 void leave_hint(char *pid_val)
