@@ -124,12 +124,8 @@ if in_session:
 if path[0] == 'vpp':
     Path(vpp_failure_handler_marker).touch()
 
-try:
-    session.delete(path)
-    session.commit()
-finally:
-    if path[0] == 'vpp':
-        Path(vpp_failure_handler_marker).unlink(missing_ok=True)
+session.delete(path)
+session.commit()
 
 if not d:
     # nothing more to do in either case of reload/rollback
