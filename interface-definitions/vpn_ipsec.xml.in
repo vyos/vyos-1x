@@ -752,6 +752,99 @@
                   <valueless/>
                 </properties>
               </leafNode>
+              <node name="dos-protection">
+                <properties>
+                  <help>Half-open IKE_SA handling and IKE_SA_INIT DoS protection</help>
+                </properties>
+                <children>
+                  <leafNode name="block-threshold">
+                    <properties>
+                      <help>Maximum number of half-open IKE_SAs for a single peer IP</help>
+                      <valueHelp>
+                        <format>u32:1-65535</format>
+                        <description>Half-open IKE_SAs per peer IP</description>
+                      </valueHelp>
+                      <constraint>
+                        <validator name="numeric" argument="--range 1-65535"/>
+                      </constraint>
+                    </properties>
+                    <defaultValue>5</defaultValue>
+                  </leafNode>
+                  <leafNode name="cookie-threshold">
+                    <properties>
+                      <help>Number of half-open IKE_SAs that activate the cookie mechanism</help>
+                      <valueHelp>
+                        <format>u32:1-65535</format>
+                        <description>Half-open IKE_SAs in total</description>
+                      </valueHelp>
+                      <constraint>
+                        <validator name="numeric" argument="--range 1-65535"/>
+                      </constraint>
+                    </properties>
+                    <defaultValue>10</defaultValue>
+                  </leafNode>
+                  <leafNode name="cookie-threshold-per-peer">
+                    <properties>
+                      <help>Number of half-open IKE_SAs for a single peer IP that activate the cookie mechanism</help>
+                      <valueHelp>
+                        <format>u32:1-65535</format>
+                        <description>Half-open IKE_SAs per peer IP</description>
+                      </valueHelp>
+                      <constraint>
+                        <validator name="numeric" argument="--range 1-65535"/>
+                      </constraint>
+                    </properties>
+                    <defaultValue>3</defaultValue>
+                  </leafNode>
+                  <leafNode name="half-open-timeout">
+                    <properties>
+                      <help>Timeout in seconds for connecting (half-open) IKE_SAs</help>
+                      <valueHelp>
+                        <format>u32:1-86400</format>
+                        <description>Timeout in seconds</description>
+                      </valueHelp>
+                      <constraint>
+                        <validator name="numeric" argument="--range 1-86400"/>
+                      </constraint>
+                    </properties>
+                    <defaultValue>30</defaultValue>
+                  </leafNode>
+                  <leafNode name="init-limit-half-open">
+                    <properties>
+                      <help>Drop new IKE_SA_INIT requests when this many IKE_SAs are half-open</help>
+                      <valueHelp>
+                        <format>u32:1-4294967295</format>
+                        <description>Maximum number of half-open IKE_SAs</description>
+                      </valueHelp>
+                      <valueHelp>
+                        <format>0</format>
+                        <description>No limit</description>
+                      </valueHelp>
+                      <constraint>
+                        <validator name="numeric" argument="--range 0-4294967295"/>
+                      </constraint>
+                    </properties>
+                    <defaultValue>0</defaultValue>
+                  </leafNode>
+                  <leafNode name="init-limit-job-load">
+                    <properties>
+                      <help>Drop new IKE_SA_INIT requests when this many jobs are queued</help>
+                      <valueHelp>
+                        <format>u32:1-4294967295</format>
+                        <description>Maximum number of queued jobs</description>
+                      </valueHelp>
+                      <valueHelp>
+                        <format>0</format>
+                        <description>No limit</description>
+                      </valueHelp>
+                      <constraint>
+                        <validator name="numeric" argument="--range 0-4294967295"/>
+                      </constraint>
+                    </properties>
+                    <defaultValue>0</defaultValue>
+                  </leafNode>
+                </children>
+              </node>
               <leafNode name="flexvpn">
                 <properties>
                   <help>Allow FlexVPN vendor ID payload (IKEv2 only)</help>
@@ -759,6 +852,19 @@
                 </properties>
               </leafNode>
               #include <include/generic-interface.xml.i>
+              <leafNode name="threads">
+                <properties>
+                  <help>Number of IKE daemon worker threads</help>
+                  <valueHelp>
+                    <format>u32:4-1024</format>
+                    <description>Number of worker threads</description>
+                  </valueHelp>
+                  <constraint>
+                    <validator name="numeric" argument="--range 4-1024"/>
+                  </constraint>
+                </properties>
+                <defaultValue>16</defaultValue>
+              </leafNode>
               <leafNode name="virtual-ip">
                 <properties>
                   <help>Allow install virtual-ip addresses</help>

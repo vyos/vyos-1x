@@ -2171,6 +2171,68 @@ class TestVPNIPsec(VyOSUnitTestSHIM.TestCase):
             cli_value = default_value(base_path + ['options', 'retransmission', cli_option])
             self.assertEqual(config_value, cli_value)
 
+    def test_dos_protection_default_settings(self):
+        # T8199: charon.conf must carry the CLI default values
+        dos_options = {
+            'block_threshold'      : 'block-threshold',
+            'cookie_threshold'     : 'cookie-threshold',
+            'cookie_threshold_ip'  : 'cookie-threshold-per-peer',
+            'half_open_timeout'    : 'half-open-timeout',
+            'init_limit_half_open' : 'init-limit-half-open',
+            'init_limit_job_load'  : 'init-limit-job-load',
+        }
+        self.cli_commit()
+
+        charon_conf = read_file(charon_file)
+        for charon_option, cli_option in dos_options.items():
+            cli_value = default_value(base_path + ['options', 'dos-protection', cli_option])
+            self.assertIn(f'\n    {charon_option} = {cli_value}\n', charon_conf)
+
+        threads = default_value(base_path + ['options', 'threads'])
+        self.assertIn(f'\n    threads = {threads}\n', charon_conf)
+        self.assertNotIn('\n    dos_protection =', charon_conf)
+
+    def test_dos_protection_settings(self):
+        # T8199: half-open IKE_SA / IKE_SA_INIT DoS protection tuning
+        dos_path = base_path + ['options', 'dos-protection']
+        threads_path = base_path + ['options', 'threads']
+        dos_options = {
+            'block-threshold'           : ('block_threshold', '50'),
+            'cookie-threshold'          : ('cookie_threshold', '200'),
+            'cookie-threshold-per-peer' : ('cookie_threshold_ip', '20'),
+            'half-open-timeout'         : ('half_open_timeout', '60'),
+            'init-limit-half-open'      : ('init_limit_half_open', '1000'),
+            'init-limit-job-load'       : ('init_limit_job_load', '500'),
+        }
+        threads = '64'
+
+        # Test values must differ from the CLI defaults, otherwise this test
+        # cannot tell a configured value from a default one
+        for cli_option, (_, value) in dos_options.items():
+            self.assertNotEqual(value, default_value(dos_path + [cli_option]))
+        self.assertNotEqual(threads, default_value(threads_path))
+
+        for cli_option, (_, value) in dos_options.items():
+            self.cli_set(dos_path + [cli_option, value])
+        self.cli_set(threads_path + [threads])
+        self.cli_commit()
+
+        charon_conf = read_file(charon_file)
+        for _, (charon_option, value) in dos_options.items():
+            self.assertIn(f'\n    {charon_option} = {value}\n', charon_conf)
+        self.assertIn(f'\n    threads = {threads}\n', charon_conf)
+
+        # Deleting the options must fall back to the CLI defaults
+        self.cli_delete(dos_path)
+        self.cli_delete(threads_path)
+        self.cli_commit()
+
+        charon_conf = read_file(charon_file)
+        for cli_option, (charon_option, _) in dos_options.items():
+            default = default_value(dos_path + [cli_option])
+            self.assertIn(f'\n    {charon_option} = {default}\n', charon_conf)
+        self.assertIn(f'\n    threads = {default_value(threads_path)}\n', charon_conf)
+
     def test_esn_settings(self):
         self.cli_set(base_path + ['ike-group', ike_group, 'key-exchange', 'ikev2'])
         self.cli_set(base_path + ['ike-group', ike_group, 'proposal', '1',  'dh-group', '14'])
