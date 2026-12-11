@@ -90,6 +90,12 @@ int main(int argc, char* argv[])
     int init_timeout = 0;
     int last = 0;
 
+    // Only queue messages on a completed connection, so a send to an absent
+    // daemon times out instead of blocking forever, and never hang on exit
+    int immediate = 1, linger = 0;
+    zmq_setsockopt(requester, ZMQ_IMMEDIATE, &immediate, sizeof(immediate));
+    zmq_setsockopt(requester, ZMQ_LINGER, &linger, sizeof(linger));
+
     debug_print("Connecting to vyos-configd ...\n");
     zmq_connect(requester, SOCKET_PATH);
 
@@ -125,6 +131,9 @@ int main(int argc, char* argv[])
 
     // if initial communication failed, pass through execution of script
     if (init_timeout) {
+        zmq_close(requester);
+        zmq_ctx_destroy(context);
+
         int ret = pass_through(argv, ex_index);
         // The conf-mode scripts do not render FRR, only the daemon does -
         // without this the FRR reload of this commit is silently skipped
@@ -210,7 +219,7 @@ int initialization(void* Requester, char* pid_val)
     sigaction(SIGALRM, &sa, NULL);
 
     timer.it_value.tv_sec = 0;
-    timer.it_value.tv_usec = 10000;
+    timer.it_value.tv_usec = 200000;
     timer.it_interval.tv_sec = timer.it_interval.tv_usec = 0;
     none_timer.it_value.tv_sec = none_timer.it_value.tv_usec = 0;
     none_timer.it_interval.tv_sec = none_timer.it_interval.tv_usec = 0;
@@ -219,24 +228,15 @@ int initialization(void* Requester, char* pid_val)
     double time_diff;
 
     char *sudo_user = getenv("SUDO_USER");
-    if (!sudo_user) {
-        char nobody[] = "nobody";
-        sudo_user = nobody;
-    }
+    if (!sudo_user) sudo_user = "nobody";
     debug_print("sudo_user is %s\n", sudo_user);
 
     char *temp_config_dir = getenv("VYATTA_TEMP_CONFIG_DIR");
-    if (!temp_config_dir) {
-        char none[] = "";
-        temp_config_dir = none;
-    }
+    if (!temp_config_dir) temp_config_dir = "";
     debug_print("temp_config_dir is %s\n", temp_config_dir);
 
     char *changes_only_dir = getenv("VYATTA_CHANGES_ONLY_DIR");
-    if (!changes_only_dir) {
-        char none[] = "";
-        changes_only_dir = none;
-    }
+    if (!changes_only_dir) changes_only_dir = "";
     debug_print("changes_only_dir is %s\n", changes_only_dir);
 
     debug_print("Sending init announcement\n");
