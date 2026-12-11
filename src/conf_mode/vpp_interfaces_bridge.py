@@ -27,6 +27,7 @@ from vyos.vpp.config_verify import verify_member_conflicts
 from vyos.vpp.config_verify import verify_vpp_interface_not_in_feature
 from vyos.vpp.utils import cli_ifaces_list
 from vyos.vpp.utils import vlan_members
+from vyos.vpp import status as vpp_status
 
 
 def get_config(config=None) -> dict:
@@ -45,6 +46,9 @@ def get_config(config=None) -> dict:
     base = ['interfaces', 'vpp', 'bridge']
 
     ifname, config = get_interface_dict(conf, base)
+    # Added by this commit; at boot every interface is
+    if not conf.exists_effective(base + [ifname]):
+        config['new_interface'] = {}
 
     if not conf.exists(['vpp']) and not conf.exists(base):
         config['remove_vpp'] = True
@@ -164,9 +168,19 @@ def apply(config):
     bridge.remove()
 
     if 'deleted' in config:
+        vpp_status.clear_failure(ifname)
         return
 
-    bridge.update(config)
+    try:
+        bridge.update(config)
+    except Exception as e:
+        vpp_status.record_boot_failure(ifname, e)
+        # Remove only a new interface. An existing one stays: the failed
+        # commit leaves it in the running configuration
+        if 'new_interface' in config:
+            bridge.remove_after_failure()
+        raise
+    vpp_status.clear_failure(ifname)
 
     return None
 

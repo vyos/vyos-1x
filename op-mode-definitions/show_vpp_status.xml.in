@@ -1,0 +1,17 @@
+<?xml version="1.0"?>
+<interfaceDefinition>
+  <node name="show">
+    <children>
+      <node name="vpp">
+        <children>
+          <node name="status">
+            <properties>
+              <help>Show VPP status</help>
+            </properties>
+            <command>sudo ${vyos_op_scripts_dir}/vpp.py show_status</command>
+          </node>
+        </children>
+      </node>
+    </children>
+  </node>
+</interfaceDefinition>
