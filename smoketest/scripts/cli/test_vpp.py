@@ -1913,6 +1913,88 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         _, out = rc_cmd('sudo vppctl show flowprobe feature')
         self.assertIn(required_str, out)
 
+    def test_20_3_vpp_ipfix_ipv6_collector(self):
+        base_ipfix = base_path + ['ipfix']
+        base_collector = base_ipfix + ['collector']
+        collector_ip6 = '2001:db8::2'
+        collector_src6 = '2001:db8::1'
+        collector_ip4 = '192.0.2.2'
+        collector_src4 = '192.0.2.1'
+        link_local = 'fe80::2'
+        tmplt_interval = '4'
+
+        self.cli_commit()
+
+        vpp = VPPControl()
+
+        def exporter(address):
+            _, exporters = vpp.api.ipfix_all_exporter_get()
+            for e in exporters:
+                if str(e.collector_address) == address:
+                    return e
+            return None
+
+        self.cli_set(base_ipfix + ['interface', interface, 'flow-variant', 'ipv6'])
+
+        # Collector and source address must be of the same address family
+        self.cli_set(base_collector + [collector_ip6, 'source-address', collector_src4])
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+
+        # Link-local addresses are rejected for the source and the collector
+        self.cli_set(base_collector + [collector_ip6, 'source-address', link_local])
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+        self.cli_delete(base_collector + [collector_ip6])
+
+        self.cli_set(base_collector + [link_local, 'source-address', collector_src6])
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+        self.cli_delete(base_collector + [link_local])
+
+        self.cli_set(base_collector + [collector_ip6, 'source-address', collector_src6])
+        self.cli_set(
+            base_collector + [collector_ip6, 'template-interval', tmplt_interval]
+        )
+        self.cli_commit()
+
+        e = exporter(collector_ip6)
+        self.assertIsNotNone(e, 'IPv6 IPFIX exporter not found')
+        self.assertEqual(str(e.src_address), collector_src6)
+        self.assertEqual(e.collector_port, 4739)  # Default port
+        self.assertEqual(e.template_interval, int(tmplt_interval))
+        self.assertEqual(e.path_mtu, 512)  # Default path MTU
+        self.assertEqual(e.vrf_id, 0)  # Default VRF, IPv6 table
+
+        _, out = rc_cmd('sudo vppctl show flowprobe feature')
+        self.assertIn(f'{interface} ip6 rx tx', out)
+
+        _, out = rc_cmd('sudo /usr/libexec/vyos/op_mode/vpp.py show_ipfix_collectors')
+        row = [l for l in out.splitlines() if f'[{collector_ip6}]:4739' in l]
+        self.assertEqual(len(row), 1, out)
+        # VPP always sets the checksum over IPv6, without the udp-checksum option
+        self.assertEqual(row[0].split()[-1], 'on')
+
+        # Moving the collector from IPv6 to IPv4 and back in one commit each
+        self.cli_delete(base_collector + [collector_ip6])
+        self.cli_set(base_collector + [collector_ip4, 'source-address', collector_src4])
+        self.cli_commit()
+        e = exporter(collector_ip4)
+        self.assertIsNotNone(e, 'IPv4 IPFIX exporter not found')
+        self.assertFalse(e.udp_checksum)  # IPv4 keeps the configured default
+        self.assertIsNone(exporter(collector_ip6))
+
+        self.cli_delete(base_collector + [collector_ip4])
+        self.cli_set(base_collector + [collector_ip6, 'source-address', collector_src6])
+        self.cli_commit()
+        self.assertIsNotNone(exporter(collector_ip6), 'IPv6 IPFIX exporter not found')
+        self.assertIsNone(exporter(collector_ip4))
+
+        # Removal disables the exporter
+        self.cli_delete(base_ipfix)
+        self.cli_commit()
+        self.assertIsNone(exporter(collector_ip6))
+
     def test_21_double_enabling_vpp(self):
         # Verify double enabling of VPP
 
