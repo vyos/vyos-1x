@@ -519,6 +519,7 @@
                     <path>vrf name</path>
                   </completionHelp>
                   <multi/>
+                  <dependency kind="vrf" alert="error"/>
                 </properties>
               </leafNode>
             </children>
