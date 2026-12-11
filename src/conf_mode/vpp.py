@@ -49,6 +49,10 @@ from vyos.utils.system import sysctl_write
 from vyos.vpp import VPPControl
 from vyos.vpp import control_host
 from vyos.vpp import VppNotRunningError
+from vyos.vpp import status as vpp_status
+from vyos.vpp.state_check.interfaces import DesiredInterface
+from vyos.vpp.state_check.interfaces import InterfaceChecker
+from vyos.vpp.state_check.dpdk import DpdkChecker
 from vyos.vpp.config_verify import (
     verify_vpp_remove_interface,
     verify_vpp_minimum_cpus,
@@ -882,86 +886,121 @@ def _start_failure_handler(config) -> bool:
     return call(f'systemctl start --no-block {failure_handler}') == 0
 
 
+def _record_failure(reason: str) -> None:
+    """Log a failed apply and store the reason for op-mode
+
+    Args:
+        reason (str): e.g. 'eth1: failed to create LCP pair: <error>'
+    """
+    # With the traceback: str(e) alone can be too short to act on, e.g.
+    # 'eth1' for a KeyError
+    vpp_log.exception(f'VPP configuration failed: {reason}')
+    vpp_status.set_failure('vpp', reason, at_boot=not boot_configuration_complete())
+
+
 def apply(config):
     # modrpobe modules
     modules = ('vfio_iommu_type1', 'vfio_pci', 'vfio_pci_core', 'vfio')
-    # Open persistent config
-    # It is required for operations with interfaces
-    if not config or 'remove' in config:
-        # Cleanup persistent config
-        with JSONStorage('vpp_conf') as persist_config:
-            persist_config.delete()
-        # And stop the service
-        call(f'systemctl stop {service_name}.service')
-        # Unlod modules (modprobe -r)
-        for module in modules:
-            _unload_module(module)
+    # The setup further down records its own failures; these are the
+    # steps before it, e.g. a driver override that fails
+    step = 'remove VPP'
+    try:
+        # Open persistent config
+        # It is required for operations with interfaces
+        if not config or 'remove' in config:
+            # Cleanup persistent config
+            with JSONStorage('vpp_conf') as persist_config:
+                persist_config.delete()
+            # And stop the service
+            call(f'systemctl stop {service_name}.service')
+            # Unlod modules (modprobe -r)
+            for module in modules:
+                _unload_module(module)
 
-        _restore_netlink_rmem_max(config.get('rmem_max_configured'))
-    else:
-        # Some interfaces required extra preparation before VPP can be started
-        if 'settings' in config and 'interface' in config.get('settings'):
-            # modprobe vfio
-            if any(
-                iface_config.get('driver') == 'dpdk'
-                for iface_config in config['settings']['interface'].values()
-            ):
-                for module in modules:
-                    _load_module(module)
+            _restore_netlink_rmem_max(config.get('rmem_max_configured'))
 
-            for iface, iface_config in config['settings']['interface'].items():
-                if iface_config['driver'] == 'dpdk':
-                    # ena interfaces require noiommu mode
-                    if iface_config['kernel_module'] == 'ena':
-                        control_host.unsafe_noiommu_mode(True)
+            # With VPP removed, an old failure is no longer true. The failure
+            # handler deletes 'vpp' only to add it back: keep the crash or
+            # failed apply it was started for
+            if not failure_handler_marker.exists():
+                vpp_status.clear()
+        else:
+            step = 'start VPP'
+            # Some interfaces required extra preparation before VPP can be started
+            if 'settings' in config and 'interface' in config.get('settings'):
+                # modprobe vfio
+                if any(
+                    iface_config.get('driver') == 'dpdk'
+                    for iface_config in config['settings']['interface'].values()
+                ):
+                    for module in modules:
+                        _load_module(module)
 
-                    original_driver = config['persist_config'][iface]['original_driver']
-                    effective_ifaces = (
-                        config.get('effective', {})
-                        .get('settings', {})
-                        .get('interface', {})
-                    )
-                    # Check if the driver needs to be overridden:
-                    # either the kernel module requires it, or the interface is being switched
-                    # from XDP (hv_netvsc) to DPDK (T7797)
-                    override_xdp_to_dpdk = (
-                        effective_ifaces.get(iface, {}).get('driver') == 'xdp'
-                        and original_driver == 'hv_netvsc'
-                    )
-                    k_module = (
-                        original_driver
-                        if override_xdp_to_dpdk
-                        else iface_config['kernel_module']
-                    )
-                    if (
-                        iface_config['kernel_module'] in override_drivers
-                        or override_xdp_to_dpdk
-                    ):
-                        control_host.override_driver(
-                            config['persist_config'][iface]['bus_id'],
-                            config['persist_config'][iface]['dev_id'],
-                            override_drivers[k_module],
+                for iface, iface_config in config['settings']['interface'].items():
+                    if iface_config['driver'] == 'dpdk':
+                        # ena interfaces require noiommu mode
+                        if iface_config['kernel_module'] == 'ena':
+                            control_host.unsafe_noiommu_mode(True)
+
+                        original_driver = config['persist_config'][iface][
+                            'original_driver'
+                        ]
+                        effective_ifaces = (
+                            config.get('effective', {})
+                            .get('settings', {})
+                            .get('interface', {})
                         )
+                        # Check if the driver needs to be overridden:
+                        # either the kernel module requires it, or the interface is
+                        # being switched from XDP (hv_netvsc) to DPDK (T7797)
+                        override_xdp_to_dpdk = (
+                            effective_ifaces.get(iface, {}).get('driver') == 'xdp'
+                            and original_driver == 'hv_netvsc'
+                        )
+                        k_module = (
+                            original_driver
+                            if override_xdp_to_dpdk
+                            else iface_config['kernel_module']
+                        )
+                        if (
+                            iface_config['kernel_module'] in override_drivers
+                            or override_xdp_to_dpdk
+                        ):
+                            control_host.override_driver(
+                                config['persist_config'][iface]['bus_id'],
+                                config['persist_config'][iface]['dev_id'],
+                                override_drivers[k_module],
+                            )
 
-        _raise_netlink_rmem_max(config['settings']['netlink_rx_buffer_size'])
+            _raise_netlink_rmem_max(config['settings']['netlink_rx_buffer_size'])
 
-        call('systemctl daemon-reload')
-        call(f'systemctl restart {service_name}.service')
+            call('systemctl daemon-reload')
+            call(f'systemctl restart {service_name}.service')
 
-    # Initialize interfaces removed from VPP
-    for iface in config.get('removed_ifaces', []):
-        initialize_interface(
-            iface['iface_name'],
-            iface['driver'],
-            config['persist_config'][iface['iface_name']],
-        )
+        # Initialize interfaces removed from VPP
+        step = 'restore interfaces removed from VPP'
+        for iface in config.get('removed_ifaces', []):
+            initialize_interface(
+                iface['iface_name'],
+                iface['driver'],
+                config['persist_config'][iface['iface_name']],
+            )
 
-        # Remove what is not in the config anymore
-        if iface['iface_name'] not in config.get('settings', {}).get('interface', {}):
-            del config['persist_config'][iface['iface_name']]
+            # Remove what is not in the config anymore
+            if iface['iface_name'] not in config.get('settings', {}).get(
+                'interface', {}
+            ):
+                del config['persist_config'][iface['iface_name']]
+    except Exception as e:
+        _record_failure(f'failed to {step}: {e}')
+        raise
 
     if 'settings' in config and 'interface' in config.get('settings'):
         interface_rx_mode = config['settings'].get('interface_rx_mode')
+
+        # Interface and step being set up, so a failure can name them
+        failed_iface = None
+        step = 'connect to VPP'
 
         # connect to VPP
         try:
@@ -974,6 +1013,7 @@ def apply(config):
             vpp_control = VPPControl()
 
             # preconfigure LCP plugin
+            step = 'configure LCP'
             if 'ignore_kernel_routes' in config['settings']:
                 vpp_control.cli_cmd('lcp param route-no-paths off')
             else:
@@ -981,6 +1021,8 @@ def apply(config):
             # add interfaces
             iproute = IPRoute()
             for iface, iface_config in config['settings']['interface'].items():
+                failed_iface = iface
+                step = 'prepare interface'
                 # add XDP interfaces
                 if iface_config['driver'] == 'xdp':
                     control_host.rename_iface(iface, f'defunct_{iface}')
@@ -1024,6 +1066,7 @@ def apply(config):
                     control_host.set_status(f'defunct_{iface}', 'up')
                     control_host.flush_ip(f'defunct_{iface}')
                 # Create lcp
+                step = 'create LCP pair'
                 if iface not in Section.interfaces():
                     vpp_control.lcp_pair_add(iface, iface)
 
@@ -1033,13 +1076,15 @@ def apply(config):
                 # We found two workarounds - pause initialization (requires
                 # main code modifications).
                 # And this one
+                step = 'bring kernel interface up'
                 # A list of matching interface indexes, empty if there is none
                 dev_indexes = iproute.link_lookup(ifname=iface)
                 if not dev_indexes:
-                    raise ConfigError(f'kernel interface {iface} does not exist')
+                    raise ConfigError('interface does not exist')
                 iproute.link('set', index=dev_indexes[0], state='up')
 
                 # Set rx-mode. Should be configured after interface state set to UP
+                step = 'set rx-mode'
                 rx_mode = interface_rx_mode
                 if rx_mode:
                     # to hardware side
@@ -1050,12 +1095,31 @@ def apply(config):
                     )
                     vpp_control.iface_rxmode(lcp_name, rx_mode)
 
-            # Synchronize routes via LCP
+            # Synchronize routes via LCP; not tied to one interface, so a
+            # failure here must not name the last one set up above
+            failed_iface = None
+            step = 'LCP resync'
             vpp_control.lcp_resync()
 
-        # Any error, not only VPP API ones: an unexpected exception here used
-        # to skip the rollback and leave VPP running half-configured
+            # Each interface must be in VPP with its LCP pair now: both are
+            # set up above, so no waiting. Its admin state is not checked
+            # here: 'interfaces ethernet' sets it. A NIC whose DPDK setup
+            # failed is in VPP but never starts, so check that as well
+            step = 'check interfaces'
+            ifaces = list(config['settings']['interface'])
+            mismatches = InterfaceChecker().compare(
+                [DesiredInterface(iface, iface, admin_up=None) for iface in ifaces],
+                vpp_control,
+            ) + DpdkChecker().compare(ifaces, vpp_control)
+            if mismatches:
+                raise ConfigError('; '.join(str(m) for m in mismatches))
+
+        # Any error, not only VPP API ones: each is rolled back and recorded
         except Exception as e:  # pylint: disable=broad-exception-caught
+            where = f'{failed_iface}: ' if failed_iface else ''
+            reason = f'{where}failed to {step}: {vpp_status.unwrap_error(e)}'
+            _record_failure(reason)
+
             # if cannot connect to VPP or an error occurred then
             # we need to stop vpp service and initialize interfaces
             call(f'systemctl stop {service_name}.service')
@@ -1090,10 +1154,12 @@ def apply(config):
 
             if restart:
                 raise ConfigError(
-                    f'An error occurred: {e}. '
+                    f'An error occurred: {reason}. '
                     'VPP service will be restarted with the previous configuration'
                 )
-            raise ConfigError(f'An error occurred: {e}. VPP service stopped')
+            raise ConfigError(f'An error occurred: {reason}. VPP service stopped')
+
+        vpp_status.clear_failure('vpp')
 
     # Save persistent config
     if 'persist_config' in config and config['persist_config']:

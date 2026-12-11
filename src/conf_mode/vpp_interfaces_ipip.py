@@ -30,6 +30,8 @@ from vyos.vpp.config_verify import (
     verify_vpp_remove_interface,
 )
 from vyos.vpp.utils import cli_ethernet_with_vifs_ifaces
+from vyos.vpp import status as vpp_status
+from vyos.vpp.state_check.interfaces import check_interfaces
 
 
 def get_config(config=None) -> dict:
@@ -48,6 +50,9 @@ def get_config(config=None) -> dict:
     base = ['interfaces', 'vpp', 'ipip']
 
     ifname, config = get_interface_dict(conf, base)
+    # Added by this commit; at boot every interface is
+    if not conf.exists_effective(base + [ifname]):
+        config['new_interface'] = {}
 
     if not conf.exists(['vpp']) and not conf.exists(base):
         config['remove_vpp'] = True
@@ -132,9 +137,22 @@ def apply(config):
     ipip.remove()
 
     if 'deleted' in config:
+        vpp_status.clear_failure(ifname)
         return None
 
-    ipip.update(config)
+    try:
+        ipip.update(config)
+        # The interface must be in VPP with the configured
+        # admin state; a difference fails the commit
+        check_interfaces(ipip.vpp, config)
+    except Exception as e:
+        vpp_status.record_boot_failure(ifname, e)
+        # Remove only a new interface. An existing one stays: the failed
+        # commit leaves it in the running configuration
+        if 'new_interface' in config:
+            ipip.remove_after_failure()
+        raise
+    vpp_status.clear_failure(ifname)
 
     call_dependents()
 

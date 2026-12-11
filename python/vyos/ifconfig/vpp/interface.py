@@ -15,13 +15,45 @@
 # with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
+from systemd import journal
+
 from vyos.vpp import VPPControl
 
 
 class VPPInterface:
+    # Set by the subclass
+    ifname: str
+
     def __init__(self, vpp_ifname):
         self.vpp_ifname = vpp_ifname
         self.vpp = VPPControl()
+
+    def remove(self, *args) -> None:
+        """Remove the interface from VPP"""
+        raise NotImplementedError
+
+    def remove_after_failure(self, *args) -> None:
+        """Remove what a failed apply left in VPP
+
+        A failure here is logged: the error of the apply is the one to report.
+
+        Args:
+            *args: passed to remove(), e.g. the members for xconnect
+        """
+        try:
+            self.remove(*args)
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            journal.send(
+                f'{self.ifname}: cannot remove after a failed apply: {e}',
+                PRIORITY=journal.LOG_ERR,
+                SYSLOG_IDENTIFIER='vpp-status',
+            )
+            return
+        journal.send(
+            f'{self.ifname}: removed from VPP after a failed apply',
+            PRIORITY=journal.LOG_WARNING,
+            SYSLOG_IDENTIFIER='vpp-status',
+        )
 
     def set_state(self, state: str):
         """Set interface state to UP or DOWN

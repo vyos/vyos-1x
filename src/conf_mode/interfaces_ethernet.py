@@ -57,6 +57,8 @@ from vyos.vpp.config_resource_checks.memory import no_multi_seg_fits
 from vyos.vpp.config_verify import verify_vpp_remove_interface
 from vyos.vpp.config_verify import verify_vpp_mac_change_supported
 from vyos.vpp.control_vpp import VPPControl
+from vyos.vpp import status as vpp_status
+from vyos.vpp.state_check.interfaces import check_interfaces
 from vyos import ConfigError
 from vyos import airbag
 airbag.enable()
@@ -579,53 +581,64 @@ def apply(ethernet):
 
     vpp_iface_config = dict_search(f'vpp.settings.interface.{ifname}', ethernet)
     if vpp_iface_config is not None and is_systemd_service_running('vpp.service'):
-        vpp_api = VPPControl()
+        try:
+            vpp_api = VPPControl()
 
-        # Enable ip4-dhcp-client-detect/ip6-icmp-ra-punt features for
-        # DHCP/DHCPv6/autoconf-configured interfaces. These features are
-        # required for VPP to process DHCP(v6) packets and assign addresses.
-        # Applies to the interface itself and its VLAN sub-interfaces
-        # (vif, vif_s).vif-c (Q-in-Q) is intentionally excluded, as it is
-        # not currently functional under VPP.
-        dhcp_targets = [(ifname, ethernet)]
-        dhcp_targets += [
-            (vif['ifname'], vif) for vif in ethernet.get('vif', {}).values()
-        ]
-        dhcp_targets += [
-            (vif_s['ifname'], vif_s) for vif_s in ethernet.get('vif_s', {}).values()
-        ]
+            # Enable ip4-dhcp-client-detect/ip6-icmp-ra-punt features for
+            # DHCP/DHCPv6/autoconf-configured interfaces. These features are
+            # required for VPP to process DHCP(v6) packets and assign addresses.
+            # Applies to the interface itself and its VLAN sub-interfaces
+            # (vif, vif_s).vif-c (Q-in-Q) is intentionally excluded, as it is
+            # not currently functional under VPP.
+            dhcp_targets = [(ifname, ethernet)]
+            dhcp_targets += [
+                (vif['ifname'], vif) for vif in ethernet.get('vif', {}).values()
+            ]
+            dhcp_targets += [
+                (vif_s['ifname'], vif_s) for vif_s in ethernet.get('vif_s', {}).values()
+            ]
 
-        for dhcp_ifname, dhcp_config in dhcp_targets:
-            if 'dhcp' in dhcp_config.get('address', []):
-                vpp_api.enable_dhcp_client(dhcp_ifname)
-            else:
-                vpp_api.disable_dhcp_client(dhcp_ifname)
+            for dhcp_ifname, dhcp_config in dhcp_targets:
+                if 'dhcp' in dhcp_config.get('address', []):
+                    vpp_api.enable_dhcp_client(dhcp_ifname)
+                else:
+                    vpp_api.disable_dhcp_client(dhcp_ifname)
 
-            if 'dhcpv6' in dhcp_config.get('address', []) or (
-                'autoconf' in dhcp_config.get('ipv6', {}).get('address', {})
-            ):
-                vpp_api.enable_icmpv6_ra_punt(dhcp_ifname)
-            else:
-                vpp_api.disable_icmpv6_ra_punt(dhcp_ifname)
+                if 'dhcpv6' in dhcp_config.get('address', []) or (
+                    'autoconf' in dhcp_config.get('ipv6', {}).get('address', {})
+                ):
+                    vpp_api.enable_icmpv6_ra_punt(dhcp_ifname)
+                else:
+                    vpp_api.disable_icmpv6_ra_punt(dhcp_ifname)
 
-        # If the interface is managed by the VPP DPDK driver, synchronize runtime
-        # parameters between Linux and the corresponding VPP LCP interfaces.
-        # Sync MTU to the VPP LCP taps for the parent and its VLAN
-        # sub-interfaces (linux-cp creates sub-interface taps with MTU 0).
-        sync_vpp_lcp_mtu(ethernet, vpp_api)
+            # If the interface is managed by the VPP DPDK driver, synchronize runtime
+            # parameters between Linux and the corresponding VPP LCP interfaces.
+            # Sync MTU to the VPP LCP taps for the parent and its VLAN
+            # sub-interfaces (linux-cp creates sub-interface taps with MTU 0).
+            sync_vpp_lcp_mtu(ethernet, vpp_api)
 
-        sync_vpp_lcp_vrf_tables(ethernet, vpp_api)
+            sync_vpp_lcp_vrf_tables(ethernet, vpp_api)
 
-        # VPP requires promiscuous mode to pass VLAN-tagged traffic;
-        # also keep it enabled for VPP bond, bridge and xconnect members
-        needs_promisc = (
-            'vif' in ethernet
-            or 'vif_s' in ethernet
-            or ifname in ethernet.get('vpp_bond_members', {})
-            or ifname in ethernet.get('vpp_bridge_members', {})
-            or ifname in ethernet.get('vpp_xconnect_members', {})
-        )
-        vpp_api.set_promisc(ifname, enable=needs_promisc)
+            # VPP requires promiscuous mode to pass VLAN-tagged traffic;
+            # also keep it enabled for VPP bond, bridge and xconnect members
+            needs_promisc = (
+                'vif' in ethernet
+                or 'vif_s' in ethernet
+                or ifname in ethernet.get('vpp_bond_members', {})
+                or ifname in ethernet.get('vpp_bridge_members', {})
+                or ifname in ethernet.get('vpp_xconnect_members', {})
+            )
+            vpp_api.set_promisc(ifname, enable=needs_promisc)
+
+            # The interface and its VLANs must be in VPP with the configured
+            # admin state; a difference fails the commit
+            if 'deleted' not in ethernet:
+                check_interfaces(vpp_api, ethernet)
+        except Exception as e:
+            # 'vpp settings interface' owns it in VPP: nothing to remove here
+            vpp_status.record_boot_failure(ifname, e)
+            raise
+        vpp_status.clear_failure(ifname)
 
     return None
 
