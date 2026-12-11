@@ -30,6 +30,7 @@ from vyos.configdep import set_dependents
 from vyos.configdep import call_dependents
 from vyos.configdict import get_interface_dict
 from vyos.configdict import leaf_node_changed
+from vyos.configdict import is_node_changed
 from vyos.configverify import verify_interface_exists
 from vyos.configverify import dynamic_interface_pattern
 from vyos.defaults import directories
@@ -177,6 +178,13 @@ def get_config(config=None):
     ipsec['install_routes'] = 'no' if conf.exists(base + ["options", "disable-route-autoinstall"]) else default_install_routes
     ipsec['interface_change'] = leaf_node_changed(conf, base + ['interface'])
 
+    # T8199: charon reads worker thread count and IKE_SA_INIT DoS thresholds
+    # only at daemon startup - a reload (SIGHUP) does not apply them
+    for node in [['options', 'dos-protection'], ['options', 'threads']]:
+        if is_node_changed(conf, base + node):
+            ipsec['restart_required'] = {}
+            break
+
     if ipsec['nhrp_exists']:
         set_dependents('nhrp', conf)
 
@@ -261,6 +269,23 @@ def verify_pki_rsa(pki, rsa_conf):
 def verify(ipsec):
     if not ipsec or 'deleted' in ipsec:
         return
+
+    # T8199: sanity check IKE_SA_INIT DoS protection thresholds
+    dos = ipsec['options']['dos_protection']
+    block = int(dos['block_threshold'])
+    cookie_peer = int(dos['cookie_threshold_per_peer'])
+    cookie_global = int(dos['cookie_threshold'])
+    if cookie_peer >= block:
+        Warning(f'DoS protection "cookie-threshold-per-peer" ({cookie_peer}) is not '
+                f'lower than "block-threshold" ({block}), peers will be blocked '
+                'before cookies are requested!')
+    if cookie_peer > cookie_global:
+        Warning(f'DoS protection "cookie-threshold-per-peer" ({cookie_peer}) is higher '
+                f'than "cookie-threshold" ({cookie_global})!')
+
+    if 'restart_required' in ipsec:
+        Warning('Changing IPsec "dos-protection" or "threads" options restarts the '
+                'IKE daemon, all IKE/IPsec SAs will be re-established!')
 
     # T8136 PPK support; keep a list of PPK IDs
     ppk_ids = []
@@ -945,7 +970,10 @@ def apply(ipsec):
         call(f'systemctl stop {systemd_service}')
         remove_vti_updown_db()
     else:
-        call(f'systemctl reload-or-restart {systemd_service}')
+        if 'restart_required' in ipsec:
+            call(f'systemctl restart {systemd_service}')
+        else:
+            call(f'systemctl reload-or-restart {systemd_service}')
         if ipsec['enabled_vti_interfaces']:
             with open_vti_updown_db_for_create_or_update() as db:
                 db.removeAllOtherInterfaces(ipsec['enabled_vti_interfaces'])
