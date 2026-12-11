@@ -19,6 +19,7 @@
 import os
 import re
 import socket
+import sys
 import time
 import unittest
 from collections import defaultdict
@@ -150,6 +151,19 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         self.cli_set(base_path + ['settings', 'poll-sleep-usec', '10'])
 
     def tearDown(self):
+        # DEBUG, not for merge: why DPDK TX queue setup fails on CI NICs
+        if not getattr(TestVPP, '_debug_printed', False):
+            TestVPP._debug_printed = True
+            pattern = '"dpdk|eth1|queue|offload|desc|error|virtio"'
+            _, log = rc_cmd(f'sudo grep -i -E {pattern} /var/log/vpp.log')
+            _, journal = rc_cmd(
+                f'sudo journalctl -b -u vpp --no-pager | grep -i -E {pattern}'
+            )
+            out = f'--- vpp.log ---\n{log[-6000:]}\n--- journal ---\n{journal[-6000:]}'
+            print(
+                f'\n=== DEBUG vpp.log ===\n{out}\n=== END DEBUG ===\n',
+                file=sys.stderr,
+            )
         try:
             # Check for running process
             self.assertTrue(process_named_running(PROCESS_NAME))
