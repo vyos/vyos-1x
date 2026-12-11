@@ -28,6 +28,9 @@ from vpp_papi import VPPIOError, VPPValueError
 
 from vyos.vpp.utils import vpp_ip_addresses_by_index
 
+# VPP returns this while there are more entries to read
+VNET_API_ERROR_EAGAIN = -165
+
 # define types for static type checkers
 AnyType = TypeVar('AnyType')
 AnyParam = ParamSpec('AnyParam')
@@ -278,19 +281,33 @@ class VPPControl:
         """
         lcp_pairs_details = []
 
-        lcp_pairs = self.__vpp_api_client.api.lcp_itf_pair_get()[1]
-        vpp_ifaces = self.__vpp_api_client.api.sw_interface_dump()
+        # VPP returns the pairs in pages. Keep asking from the cursor
+        # until it stops returning EAGAIN
+        lcp_pairs = []
+        cursor = 0
+        while True:
+            reply, details = self.__vpp_api_client.api.lcp_itf_pair_get(cursor=cursor)
+            lcp_pairs.extend(details)
+            if reply.retval != VNET_API_ERROR_EAGAIN or reply.cursor == cursor:
+                break
+            cursor = reply.cursor
+
+        # Map index to name once. Searching all interfaces for each pair
+        # is slow with many VLANs
+        vpp_names = {
+            i.sw_if_index: i.interface_name
+            for i in self.__vpp_api_client.api.sw_interface_dump()
+        }
         for pair in lcp_pairs:
             pair_details = {
                 'kernel_name': pair.host_if_name,
                 'vpp_index_hw': pair.phy_sw_if_index,
                 'vpp_index_kernel': pair.host_sw_if_index,
             }
-            for vpp_iface in vpp_ifaces:
-                if vpp_iface.sw_if_index == pair_details['vpp_index_hw']:
-                    pair_details['vpp_name_hw'] = vpp_iface.interface_name
-                if vpp_iface.sw_if_index == pair_details['vpp_index_kernel']:
-                    pair_details['vpp_name_kernel'] = vpp_iface.interface_name
+            if pair.phy_sw_if_index in vpp_names:
+                pair_details['vpp_name_hw'] = vpp_names[pair.phy_sw_if_index]
+            if pair.host_sw_if_index in vpp_names:
+                pair_details['vpp_name_kernel'] = vpp_names[pair.host_sw_if_index]
 
             lcp_pairs_details.append(pair_details)
 
@@ -606,22 +623,41 @@ class VPPControl:
         return self.__vpp_api_client.api
 
     @_Decorators.api_call
-    def map_pppoe_interface(self, ifname: str) -> None:
+    def sync_pppoe_mappings(self, ifnames: list[str]) -> None:
         """
-        Create PPPoE mapping between data-plane and control-plane interfaces.
+        Make PPPoE mappings match the given interfaces: add missing mappings
+        and delete the others. Existing mappings that are still wanted are
+        not touched.
 
         Args:
-            ifname (str): Name of an interface in kernel.
+            ifnames (list[str]): Names of interfaces in kernel.
         """
-        vpp_pair = self.lcp_pair_find(kernel_name=ifname)
-        if vpp_pair:
-            vpp_iface_index = vpp_pair['vpp_index_hw']
-            vpp_pair_index = vpp_pair['vpp_index_kernel']
-            self.__vpp_api_client.api.pppoe_add_del_cp(
-                dp_sw_if_index=vpp_iface_index,
-                cp_sw_if_index=vpp_pair_index,
-                is_add=True,
-            )
+        # Read all pairs once. One request per interface is too slow
+        # with thousands of VLANs
+        pairs = {
+            pair['kernel_name']: (pair['vpp_index_hw'], pair['vpp_index_kernel'])
+            for pair in self.lcp_pairs_list()
+        }
+        # Skip interfaces without an LCP pair: there is no Linux interface
+        # to send their PPPoE packets to
+        wanted = dict(pairs[ifname] for ifname in ifnames if ifname in pairs)
+        current = self.get_pppoe_interface_mapping()
+
+        # Delete mappings that are not wanted or point to another
+        # Linux interface
+        for dp_index, cp_index in current.items():
+            if wanted.get(dp_index) != cp_index:
+                self.delete_pppoe_mapping(dp_index, cp_index)
+
+        # Add missing mappings. VPP refuses a second mapping for an
+        # interface (ENTRY_ALREADY_EXISTS), so correct ones are skipped
+        for dp_index, cp_index in wanted.items():
+            if current.get(dp_index) != cp_index:
+                self.__vpp_api_client.api.pppoe_add_del_cp(
+                    dp_sw_if_index=dp_index,
+                    cp_sw_if_index=cp_index,
+                    is_add=True,
+                )
 
     @_Decorators.api_call
     def get_pppoe_interface_mapping(self) -> dict:
