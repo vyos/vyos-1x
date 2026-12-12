@@ -61,16 +61,18 @@ class TunnelIf(Interface):
         'parameters.ip.ignore_df'         : 'ignore-df',
         'parameters.ip.tos'               : 'tos',
         'parameters.ip.ttl'               : 'ttl',
-        'parameters.erspan.direction'     : 'erspan_dir',
-        'parameters.erspan.hw_id'         : 'erspan_hwid',
-        'parameters.erspan.index'         : 'erspan',
-        'parameters.erspan.version'       : 'erspan_ver',
     }
     mapping_ipv6 = {
         'parameters.ipv6.encaplimit'      : 'encaplimit',
         'parameters.ipv6.flowlabel'       : 'flowlabel',
         'parameters.ipv6.hoplimit'        : 'hoplimit',
         'parameters.ipv6.tclass'          : 'tclass',
+    }
+    mapping_erspan = {
+        'parameters.erspan.direction': 'erspan_dir',
+        'parameters.erspan.hw_id': 'erspan_hwid',
+        'parameters.erspan.index': 'erspan',
+        'parameters.erspan.version': 'erspan_ver',
     }
 
     # TODO: This is surely used for more than tunnels
@@ -103,10 +105,16 @@ class TunnelIf(Interface):
         super().__init__(ifname, **kargs)
 
     def _create(self):
-        if self.config['encapsulation'] in ['ipip6', 'ip6ip6', 'ip6gre']:
-            mapping = { **self.mapping, **self.mapping_ipv6 }
+        if self.config['encapsulation'] in [
+            'ipip6',
+            'ip6ip6',
+            'ip6gre',
+            'ip6gretap',
+            'ip6erspan',
+        ]:
+            mapping = {**self.mapping, **self.mapping_ipv6, **self.mapping_erspan}
         else:
-            mapping = { **self.mapping, **self.mapping_ipv4 }
+            mapping = {**self.mapping, **self.mapping_ipv4, **self.mapping_erspan}
 
         cmd = ['ip', 'tunnel', 'add', self.ifname, 'mode', self.config['encapsulation']]
         if self.config['encapsulation'] in ['gretap', 'ip6gretap', 'erspan', 'ip6erspan']:
