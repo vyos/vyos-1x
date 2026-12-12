@@ -131,6 +131,20 @@ class TunnelInterfaceTest(BasicInterfaceTest.TestCase):
                     self.cli_commit()
                 self.cli_delete(self._base_path + [interface, 'source-interface'])
 
+            # PMTU discovery cannot be disabled on IPv6 encapsulations
+            self.cli_set(
+                self._base_path + [interface, 'parameters', 'ip', 'no-pmtu-discovery']
+            )
+            self.cli_set(self._base_path + [interface, 'parameters', 'ip', 'ttl', '0'])
+            with self.assertRaises(ConfigSessionError):
+                self.cli_commit()
+            self.cli_delete(self._base_path + [interface, 'parameters', 'ip'])
+
+            self.cli_set(
+                self._base_path
+                + [interface, 'parameters', 'ipv6', 'encaplimit', 'none']
+            )
+
             # Check if commit is ok
             self.cli_commit()
 
@@ -140,6 +154,7 @@ class TunnelInterfaceTest(BasicInterfaceTest.TestCase):
 
             self.assertEqual(interface, conf['ifname'])
             self.assertEqual(mtu, conf['mtu'])
+            self.assertTrue(conf['linkinfo']['info_data']['ip6_tnl_f_ign_encap_limit'])
 
             # Not applicable for ip6gre
             if 'proto' in conf['linkinfo']['info_data']:
@@ -268,6 +283,9 @@ class TunnelInterfaceTest(BasicInterfaceTest.TestCase):
         self.cli_set(self._base_path + [interface, 'encapsulation', encapsulation])
         self.cli_set(self._base_path + [interface, 'source-address', self.local_v6])
         self.cli_set(self._base_path + [interface, 'remote', remote_ip6])
+        self.cli_set(
+            self._base_path + [interface, 'parameters', 'ipv6', 'encaplimit', 'none']
+        )
 
         # ERSPAN requires ip key parameter
         with self.assertRaises(ConfigSessionError):
@@ -303,6 +321,7 @@ class TunnelInterfaceTest(BasicInterfaceTest.TestCase):
         self.assertEqual(direction,         conf['linkinfo']['info_data']['erspan_dir'])
         self.assertTrue(                    conf['linkinfo']['info_data']['iseq'])
         self.assertTrue(                    conf['linkinfo']['info_data']['oseq'])
+        self.assertTrue(conf['linkinfo']['info_data']['ip6_tnl_f_ign_encap_limit'])
 
         # Change remote ip address (inc host by 2
         new_remote = inc_ip(remote_ip6, 2)

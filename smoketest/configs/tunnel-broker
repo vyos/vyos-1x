@@ -83,6 +83,18 @@ interfaces {
         local-ip 192.0.2.4
         remote-ip 192.0.2.104
     }
+    tunnel tun600 {
+        address 172.16.0.21/30
+        encapsulation ip6gretap
+        local-ip 2001:db8::1
+        parameters {
+            ip {
+                tos 20
+                ttl 32
+            }
+        }
+        remote-ip 2001:db8::2
+    }
 }
 protocols {
     static {
