@@ -55,6 +55,11 @@ RDEP_KINDS = {
     'vrf': None,
 }
 
+# Sentinel values that do not name a dependency at the given reference path.
+RDEP_VALUE_EXCLUSIONS = {
+    'interface': {('nat', 'static', 'rule', 'inbound-interface'): ['any']},
+}
+
 
 @dataclass
 class ConfigDictCache:
@@ -193,7 +198,10 @@ class ConfigManager:
             return
 
         dependent_value_paths = dependent_value_paths_of_kind(
-            kind, self.reference_tree, self.session_config
+            kind,
+            self.reference_tree,
+            self.session_config,
+            value_exclusions=RDEP_VALUE_EXCLUSIONS.get(kind),
         )
 
         LOG.debug(f'dependent_value_paths: {dependent_value_paths}')

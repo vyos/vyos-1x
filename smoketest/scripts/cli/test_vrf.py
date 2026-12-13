@@ -556,6 +556,54 @@ class VRFTest(VyOSUnitTestSHIM.TestCase):
         self.cli_commit()
         self.assertFalse(interface_exists(vrf))
 
+    def test_delete_vrf_with_static_nat_any(self):
+        vrf = 'any'
+        static_nat = ['nat', 'static', 'rule', '7000']
+        self._cleanup_paths.append(static_nat)
+
+        self.cli_set(base_path + ['name', vrf, 'table', '7000'])
+        self.cli_set(static_nat + ['destination', 'address', '203.0.113.5'])
+        self.cli_set(static_nat + ['translation', 'address', '192.0.2.5'])
+        self.cli_set(static_nat + ['inbound-interface', 'any'])
+        self.cli_commit()
+
+        self.cli_delete(base_path + ['name', vrf])
+        self.cli_commit()
+        self.assertFalse(interface_exists(vrf))
+
+    def test_delete_vrf_refused_for_zone_and_policy_interfaces(self):
+        vrf = 'refd'
+        zone = ['firewall', 'zone', 'refd_zone']
+        policies = [['policy', family, 'refd_policy'] for family in ('route', 'route6')]
+        self._cleanup_paths.extend([zone, *policies])
+
+        self.cli_set(base_path + ['name', vrf, 'table', '7000'])
+        self.cli_commit()
+
+        self.cli_set(zone + ['default-action', 'drop'])
+        self.cli_set(zone + ['member', 'interface', 'dum*'])
+        references = [zone + ['member', 'interface']]
+        references.extend(policy + ['interface'] for policy in policies)
+        for path in references:
+            self.cli_set(path + [vrf])
+        self.cli_commit()
+
+        self.cli_delete(base_path + ['name', vrf])
+        with self.assertRaises(ConfigSessionError) as err:
+            self.cli_commit()
+        for path in references:
+            with self.subTest(reference=path):
+                self.assertRegex(
+                    str(err.exception),
+                    wrapped_error_regex(
+                        f'"vrf name {vrf}" is required by: "{" ".join(path)}"'
+                    ),
+                )
+            self.cli_delete(path + [vrf])
+
+        self.cli_commit()
+        self.assertFalse(interface_exists(vrf))
+
     def test_vrf_disable_forwarding(self):
         table = '2000'
         for vrf in vrfs:
