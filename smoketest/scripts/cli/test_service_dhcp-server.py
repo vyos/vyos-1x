@@ -836,6 +836,58 @@ class TestServiceDHCPServer(VyOSUnitTestSHIM.TestCase):
         # Check for running process
         self.verify_service_running()
 
+    def test_reservations_globally_disabled(self):
+        shared_net_name = 'SMOKE-2'
+
+        range_0_start = inc_ip(subnet, 10)
+        range_0_stop = inc_ip(subnet, 20)
+        range_1_start = inc_ip(subnet, 40)
+        range_1_stop = inc_ip(subnet, 50)
+
+        self.setup_single_pool_range(
+            range_0_start, range_0_stop, range_1_start, range_1_stop, shared_net_name
+        )
+        
+        # commit changes
+        self.cli_commit()
+
+        # load config file
+        config = read_file(KEA4_CONF)
+        obj = loads(config)
+
+        # Ensure host reservations are always globally disabled
+        self.verify_config_value(
+            obj, ['Dhcp4'], 'reservations-global', False
+        )
+        self.verify_config_value(
+            obj, ['Dhcp4'], 'reservations-in-subnet', False
+        )
+
+        # Configure static mapping and ensure they are still disabled globally
+        pool = base_path + ['shared-network-name', shared_net_name, 'subnet', subnet]
+        self.cli_set(
+                pool
+                + [
+                    'static-mapping',
+                    'client1',
+                    'mac',
+                    '00:50:00:00:00:00',
+                ]
+            )
+        self.cli_commit()
+
+        # reload config file
+        config = read_file(KEA4_CONF)
+        obj = loads(config)
+
+        # Ensure host reservations are always globally disabled
+        self.verify_config_value(
+            obj, ['Dhcp4'], 'reservations-global', False
+        )
+        self.verify_config_value(
+            obj, ['Dhcp4'], 'reservations-in-subnet', False
+        )
+
     def test_dhcp_single_pool_static_mapping(self):
         shared_net_name = 'SMOKE-2'
         domain_name = 'private'
@@ -984,6 +1036,204 @@ class TestServiceDHCPServer(VyOSUnitTestSHIM.TestCase):
 
         # Check for running process
         self.verify_service_running()
+
+    def test_reservations_enabled_per_shared_network(self):
+        lease_time = '14400'
+
+        for network in ['0', '1', '2']:
+            shared_net_name = f'VyOS-SMOKETEST-{network}'
+            subnet = f'192.0.{network}.0/24'
+            router = inc_ip(subnet, 1)
+            dns_1 = inc_ip(subnet, 2)
+
+            range_0_start = inc_ip(subnet, 10)
+            range_0_stop = inc_ip(subnet, 20)
+
+            pool = base_path + [
+                'shared-network-name',
+                shared_net_name,
+                'subnet',
+                subnet,
+            ]
+            self.cli_set(pool + ['subnet-id', str(int(network) + 1)])
+            # we use the first subnet IP address as default gateway
+            self.cli_set(pool + ['option', 'default-router', router])
+            self.cli_set(pool + ['option', 'name-server', dns_1])
+            self.cli_set(pool + ['option', 'domain-name', domain_name])
+            self.cli_set(pool + ['lease', lease_time])
+
+            self.cli_set(pool + ['range', '0', 'start', range_0_start])
+            self.cli_set(pool + ['range', '0', 'stop', range_0_stop])
+
+        # Set static mapping in second shared network containing a single subnet
+        self.cli_set(
+            base_path
+            + [
+                'shared-network-name',
+                'VyOS-SMOKETEST-1',
+                'subnet',
+                '192.0.1.0/24',
+                'static-mapping',
+                'client1',
+                'mac',
+                '02:50:00:00:00:60'
+            ]
+        )
+
+        self.cli_set(
+            base_path
+            + [
+                'shared-network-name',
+                'VyOS-SMOKETEST-1',
+                'subnet',
+                '192.0.1.0/24',
+                'static-mapping',
+                'client1',
+                'ip-address',
+                '192.0.1.60'
+            ]
+        )
+
+        # Create second subnet in third shared network and add static mapping to that new subnet
+        range_3_start = inc_ip('192.0.3.0/24', 10)
+        range_3_stop = inc_ip('192.0.3.0/24', 20)
+        self.cli_set(
+            base_path
+            + [
+                'shared-network-name',
+                'VyOS-SMOKETEST-2',
+                'subnet',
+                '192.0.3.0/24',
+                'subnet-id',
+                '4'
+            ]
+        )
+
+        self.cli_set(
+            base_path
+            + [
+                'shared-network-name',
+                'VyOS-SMOKETEST-2',
+                'subnet',
+                '192.0.3.0/24',
+                'range',
+                '3',
+                'start',
+                range_3_start
+            ]
+        )
+        
+        self.cli_set(
+            base_path
+            + [
+                'shared-network-name',
+                'VyOS-SMOKETEST-2',
+                'subnet',
+                '192.0.3.0/24',
+                'range',
+                '3',
+                'stop',
+                range_3_stop
+            ]
+        )
+
+        self.cli_set(
+            base_path
+            + [
+                'shared-network-name',
+                'VyOS-SMOKETEST-2',
+                'subnet',
+                '192.0.3.0/24',
+                'static-mapping',
+                'client1',
+                'mac',
+                '02:50:00:00:00:61'
+            ]
+        )
+
+        self.cli_set(
+            base_path
+            + [
+                'shared-network-name',
+                'VyOS-SMOKETEST-2',
+                'subnet',
+                '192.0.3.0/24',
+                'static-mapping',
+                'client1',
+                'ip-address',
+                '192.0.3.61'
+            ]
+        )
+        
+        # commit changes
+        self.cli_commit()
+
+        config = read_file(KEA4_CONF)
+        obj = loads(config)
+
+        # the first shared network should have reservations disabled
+        self.assertNotIn(
+            'reservations-in-subnet',
+            obj['Dhcp4']['shared-networks'][0]
+        )
+
+        # the second shared network should have reservations enabled
+        self.verify_config_value(
+            obj, ['Dhcp4', 'shared-networks', 1],
+            'reservations-in-subnet',
+            True,
+        )
+
+        # the third shared network should have reservations enabled
+        self.verify_config_value(
+            obj, ['Dhcp4', 'shared-networks', 2],
+            'reservations-in-subnet',
+            True,
+        )
+
+        # delete static mappings and ensure reservations are disabled in all subnets
+        self.cli_delete(
+            base_path
+            + [
+                'shared-network-name',
+                'VyOS-SMOKETEST-1',
+                'subnet',
+                '192.0.1.0/24',
+                'static-mapping'
+            ]
+        )
+
+        self.cli_delete(
+            base_path
+            + [
+                'shared-network-name',
+                'VyOS-SMOKETEST-2',
+                'subnet',
+                '192.0.3.0/24',
+                'static-mapping'
+            ]
+        )
+
+        # commit changes
+        self.cli_commit()
+
+        config = read_file(KEA4_CONF)
+        obj = loads(config)
+
+        # there should be no longer be any reservations-in-subnet config in any shared network
+        self.assertNotIn(
+            'reservations-in-subnet',
+            obj['Dhcp4']['shared-networks'][0]
+        )
+        self.assertNotIn(
+            'reservations-in-subnet',
+            obj['Dhcp4']['shared-networks'][1]
+        )
+        self.assertNotIn(
+            'reservations-in-subnet',
+            obj['Dhcp4']['shared-networks'][2]
+        )
+        
 
     def test_dhcp_multiple_pools(self):
         lease_time = '14400'
