@@ -520,8 +520,8 @@ class VRFTest(VyOSUnitTestSHIM.TestCase):
         source_nat = ['nat', 'source', 'rule', '7000']
         static_nat = ['nat', 'static', 'rule', '7000']
         nat66 = ['nat66', 'source', 'rule', '7000']
-        rules = [firewall, source_nat, static_nat, nat66]
-        self._cleanup_paths.extend(rules)
+        cleanup_paths = [['nat'], ['nat66'], firewall]
+        self._cleanup_paths.extend(cleanup_paths)
 
         self.cli_set(base_path + ['name', vrf, 'table', '7000'])
         self.cli_set(firewall + ['action', 'accept'])
@@ -551,15 +551,15 @@ class VRFTest(VyOSUnitTestSHIM.TestCase):
                     ),
                 )
 
-        for rule in rules:
-            self.cli_delete(rule)
+        for path in cleanup_paths:
+            self.cli_delete(path)
         self.cli_commit()
         self.assertFalse(interface_exists(vrf))
 
     def test_delete_vrf_with_static_nat_any(self):
         vrf = 'any'
         static_nat = ['nat', 'static', 'rule', '7000']
-        self._cleanup_paths.append(static_nat)
+        self._cleanup_paths.append(['nat'])
 
         self.cli_set(base_path + ['name', vrf, 'table', '7000'])
         self.cli_set(static_nat + ['destination', 'address', '203.0.113.5'])
