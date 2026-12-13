@@ -14,13 +14,19 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+import re
 import unittest
+
+from subprocess import PIPE
+from subprocess import Popen
+from time import sleep
 
 from base_interfaces_test import BasicInterfaceTest
 from base_vyostest_shim import VyOSUnitTestSHIM
 
 from vyos.configsession import ConfigSessionError
 from vyos.utils.network import get_interface_config
+from vyos.utils.process import rc_cmd
 from vyos.template import inc_ip
 
 remote_ip4 = '192.0.2.100'
@@ -735,6 +741,78 @@ class TunnelInterfaceTest(BasicInterfaceTest.TestCase):
                 self.cli_commit()
         self.cli_set(self._base_path + [interface, 'source-interface', 'eth0'])
         self.cli_commit()
+
+    def test_ipv6_tunnel_mtu_kept(self):
+        # Changing an ipip6 or ip6ip6 tunnel makes the Kernel recalculate its
+        # MTU from the route to the remote, a commit which does not change
+        # any tunnel option must leave the MTU alone
+        interface = 'tun1080'
+        # the Kernel only recalculates the MTU if there is a route to remote
+        self.cli_set(
+            ['interfaces', 'dummy', source_if2, 'address', '2001:db8::fffe/64']
+        )
+
+        # the source-interface the Kernel holds is compared on every commit
+        for source_interface in [None, source_if2]:
+            for encapsulation in ['ipip6', 'ip6ip6']:
+                base = self._base_path + [interface]
+                self.cli_set(base + ['encapsulation', encapsulation])
+                self.cli_set(base + ['source-address', self.local_v6])
+                self.cli_set(base + ['remote', remote_ip6])
+                if source_interface:
+                    self.cli_set(base + ['source-interface', source_interface])
+                self.cli_commit()
+
+                monitor = Popen(
+                    ['ip', '-o', 'monitor', 'link', 'dev', interface],
+                    stdout=PIPE,
+                    text=True,
+                )
+                try:
+                    sleep(1)
+                    self.cli_set(
+                        base + ['description', f'{encapsulation} {source_interface}']
+                    )
+                    self.cli_commit()
+                    sleep(1)
+                finally:
+                    monitor.terminate()
+                    messages = monitor.communicate()[0]
+
+                # all link messages sent during the commit carry the configured MTU
+                self.assertEqual({str(mtu)}, set(re.findall(r' mtu (\d+) ', messages)))
+
+        self.cli_delete(['interfaces', 'dummy', source_if2, 'address'])
+
+    def test_tunnel_endpoints_restored(self):
+        # A commit which leaves the tunnel options alone still restores the
+        # source-interface, source-address and remote held by the Kernel, e.g.
+        # after the source-interface was re-created with another ifindex
+        interface = 'tun1090'
+        base = self._base_path + [interface]
+        for encapsulation, local, remote, other_local, other_remote in [
+            ('gre', self.local_v4, remote_ip4, '192.0.2.98', '192.0.2.99'),
+            ('ip6ip6', self.local_v6, remote_ip6, '2001:db8::98', '2001:db8::99'),
+        ]:
+            self.cli_set(base + ['encapsulation', encapsulation])
+            self.cli_set(base + ['source-address', local])
+            self.cli_set(base + ['source-interface', source_if])
+            self.cli_set(base + ['remote', remote])
+            self.cli_commit()
+
+            rc, out = rc_cmd(
+                f'sudo ip tunnel change {interface} mode {encapsulation} '
+                f'local {other_local} remote {other_remote} dev {source_if2}'
+            )
+            self.assertEqual(0, rc, out)
+
+            self.cli_set(base + ['description', encapsulation])
+            self.cli_commit()
+
+            tmp = get_interface_config(interface)['linkinfo']['info_data']
+            self.assertEqual(local, tmp['local'])
+            self.assertEqual(remote, tmp['remote'])
+            self.assertEqual(source_if, tmp['link'])
 
 if __name__ == '__main__':
     unittest.main(verbosity=2, failfast=VyOSUnitTestSHIM.TestCase.debug_on())
