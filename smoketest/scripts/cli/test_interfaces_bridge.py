@@ -35,6 +35,7 @@ class BridgeInterfaceTest(BasicInterfaceTest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls._base_path = ['interfaces', 'bridge']
+        cls._test_dhcp_vlan_qinq_link_down_up = True
         cls._members = []
 
         # we need to filter out VLAN interfaces identified by a dot (.)
@@ -224,6 +225,12 @@ class BridgeInterfaceTest(BasicInterfaceTest.TestCase):
             base = self._base_path + [interface]
             self.cli_set(base + ['enable-vlan'])
         super().test_vif_8021q_lower_up_down()
+
+    def test_dhcp_client_vlan_link_down_up(self):
+        for interface in self._interfaces:
+            base = self._base_path + [interface]
+            self.cli_set(base + ['enable-vlan'])
+        super().test_dhcp_client_vlan_link_down_up()
 
     def test_vif_8021q_qos_change(self):
         for interface in self._interfaces:
