@@ -108,16 +108,16 @@
                       </leafNode>
                       <leafNode name="update-interval">
                         <properties>
-                          <help>Minimum interval between feed updates in minutes</help>
+                          <help>Minimum interval between feed updates in hours</help>
                           <valueHelp>
-                            <format>u32:5-10080</format>
-                            <description>Minutes between feed update attempts</description>
+                            <format>u32:1-168</format>
+                            <description>Hours between feed update attempts</description>
                           </valueHelp>
                           <constraint>
-                            <validator name="numeric" argument="--range 5-10080"/>
+                            <validator name="numeric" argument="--range 1-168"/>
                           </constraint>
                         </properties>
-                        <defaultValue>480</defaultValue>
+                        <defaultValue>8</defaultValue>
                       </leafNode>
                       <leafNode name="max-size">
                         <properties>

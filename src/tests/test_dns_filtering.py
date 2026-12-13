@@ -58,7 +58,7 @@ class DNSFilteringTests(unittest.TestCase):
             'allow_domain': ['Example.COM.', '*.Safe.example'],
             'block_domain': ['bad.example'],
         })
-        self.assertEqual(config['list']['sample-feed']['update_interval'], 480)
+        self.assertEqual(config['list']['sample-feed']['update_interval'], 8)
         self.assertEqual(config['list']['sample-feed']['max_size'], 32)
         self.assertEqual(config['allow_domain'], ['*.safe.example', 'example.com'])
 
@@ -91,6 +91,13 @@ class DNSFilteringTests(unittest.TestCase):
             dns_filtering.normalize_filtering({
                 'list': {f'list-{i}': {'url': 'https://example.org/list'} for i in range(9)}
             })
+        for interval in (0, 169):
+            with self.subTest(interval=interval), self.assertRaisesRegex(
+                    dns_filtering.FilteringError, '1..168 hours'):
+                dns_filtering.normalize_filtering({
+                    'list': {'sample': {'url': 'https://example.org/rpz',
+                                        'update_interval': interval}},
+                })
         for name in ('allow', 'block'):
             with self.subTest(reserved=name), self.assertRaisesRegex(
                     dns_filtering.FilteringError, 'reserved'):
@@ -855,8 +862,18 @@ ads.example.feed.example. 60 IN CNAME .
         self.assertEqual(dns_filtering.retry_delay(1), 60)
         self.assertEqual(dns_filtering.retry_delay(6), 1800)
         self.assertEqual(dns_filtering.retry_delay(99), 1800)
-        self.assertEqual(dns_filtering.retry_delay(4, 3600, 60), 3600)
-        self.assertEqual(dns_filtering.retry_delay(4, 'invalid', 5), 300)
+        self.assertEqual(dns_filtering.retry_delay(4, 3600, 1), 3600)
+        self.assertEqual(dns_filtering.retry_delay(4, 'invalid', 5), 480)
+
+    def test_update_interval_is_scheduled_in_hours(self):
+        settings = {'url': 'https://example.org/rpz', 'update_interval': 2}
+        entry = {'url_hash': dns_filtering._url_hash(settings),
+                 'last_attempt_at': 10_000, 'attempt_monotonic': 100,
+                 'attempt_boot_id': 'boot'}
+        due = dns_filtering._refresh_due(
+            'sample', settings, entry, 10_000, 100, 'boot')
+        self.assertGreaterEqual(due - 10_000, 2 * 3600)
+        self.assertLessEqual(due - 10_000, 2 * 3600 + 60)
 
     def test_error_text_redacts_urls_and_control_characters(self):
         message = dns_filtering._safe_error_text(

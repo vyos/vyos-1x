@@ -155,12 +155,12 @@ def normalize_filtering(config):
             raise FilteringError(f'Invalid configuration for DNS filtering list {name}')
         url = normalize_url(value.get('url'))
         try:
-            interval = int(value.get('update_interval', value.get('update-interval', 480)))
+            interval = int(value.get('update_interval', value.get('update-interval', 8)))
             max_size = int(value.get('max_size', value.get('max-size', 32)))
         except (TypeError, ValueError) as error:
             raise FilteringError(f'Invalid refresh interval or max-size for {name}') from error
-        if not 5 <= interval <= 10_080:
-            raise FilteringError(f'Update interval for {name} must be 5..10080 minutes')
+        if not 1 <= interval <= 168:
+            raise FilteringError(f'Update interval for {name} must be 1..168 hours')
         if not 1 <= max_size <= 32:
             raise FilteringError(f'Max-size for {name} must be 1..32 MiB')
         result['list'][name] = {
@@ -1680,7 +1680,7 @@ def _refresh_due(name, settings, entry, now, monotonic, boot_id, manual=False):
                             settings['update_interval'])
     else:
         seed = hashlib.sha256(f"{name}:{entry['last_attempt_at']}".encode()).digest()
-        delay = settings['update_interval'] * 60 + int.from_bytes(seed[:2], 'big') % 61
+        delay = settings['update_interval'] * 3600 + int.from_bytes(seed[:2], 'big') % 61
     attempt = entry.get('attempt_monotonic')
     if (entry.get('attempt_boot_id') == boot_id and type(attempt) is int
             and 0 <= attempt <= monotonic):
@@ -1793,8 +1793,8 @@ def _record_worker_error(error):
             'message': _safe_error_text(error)}
 
 
-def retry_delay(failures, retry_after=None, interval_minutes=480):
-    ceiling = interval_minutes * 60
+def retry_delay(failures, retry_after=None, interval_hours=8):
+    ceiling = interval_hours * 3600
     if retry_after is not None:
         try:
             candidate = max(0, min(int(retry_after), ceiling))

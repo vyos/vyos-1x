@@ -117,7 +117,7 @@ def _list_records():
             'loaded_at': _utc(loaded.get('loaded_at')),
             'next_refresh_at': _utc(next_refresh),
             'last_error': _last_error(entry),
-            'update_interval': settings['update_interval'],
+            'update_interval_hours': settings['update_interval'],
             'max_size': settings['max_size'],
         }
         output.append(item)

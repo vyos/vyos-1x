@@ -76,6 +76,14 @@ class DNSFilteringOpModeTests(unittest.TestCase):
         self.assertNotIn("{'code'", text)
         self.assertEqual(raw['last_error']['code'], 'FeedHTTPError')
 
+    def test_status_reports_configured_interval_in_hours(self):
+        record = {'name': 'example-feed', 'update_interval_hours': 8}
+        with patch.object(op, '_list_records', return_value=[record]):
+            raw = op.show_list('example-feed', raw=True)
+            text = op.show_list('example-feed')
+        self.assertEqual(raw['update_interval_hours'], 8)
+        self.assertIn('update interval hours', text)
+
 
 if __name__ == '__main__':
     unittest.main()
