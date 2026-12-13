@@ -514,6 +514,48 @@ class VRFTest(VyOSUnitTestSHIM.TestCase):
         )
         self.assertFalse(interface_exists(vrf))
 
+    def test_delete_vrf_refused_for_interface_matches(self):
+        vrf = 'refd'
+        firewall = ['firewall', 'ipv4', 'forward', 'filter', 'rule', '7000']
+        source_nat = ['nat', 'source', 'rule', '7000']
+        static_nat = ['nat', 'static', 'rule', '7000']
+        nat66 = ['nat66', 'source', 'rule', '7000']
+        rules = [firewall, source_nat, static_nat, nat66]
+        self._cleanup_paths.extend(rules)
+
+        self.cli_set(base_path + ['name', vrf, 'table', '7000'])
+        self.cli_set(firewall + ['action', 'accept'])
+        self.cli_set(source_nat + ['translation', 'address', 'masquerade'])
+        self.cli_set(static_nat + ['destination', 'address', '203.0.113.5'])
+        self.cli_set(static_nat + ['translation', 'address', '192.0.2.5'])
+        self.cli_set(nat66 + ['translation', 'address', 'masquerade'])
+        references = [
+            firewall + ['inbound-interface', 'name'],
+            source_nat + ['outbound-interface', 'name'],
+            static_nat + ['inbound-interface'],
+            nat66 + ['outbound-interface', 'name'],
+        ]
+        for path in references:
+            self.cli_set(path + [vrf])
+        self.cli_commit()
+
+        self.cli_delete(base_path + ['name', vrf])
+        with self.assertRaises(ConfigSessionError) as err:
+            self.cli_commit()
+        for path in references:
+            with self.subTest(reference=path):
+                self.assertRegex(
+                    str(err.exception),
+                    wrapped_error_regex(
+                        f'"vrf name {vrf}" is required by: "{" ".join(path)}"'
+                    ),
+                )
+
+        for rule in rules:
+            self.cli_delete(rule)
+        self.cli_commit()
+        self.assertFalse(interface_exists(vrf))
+
     def test_vrf_disable_forwarding(self):
         table = '2000'
         for vrf in vrfs:
