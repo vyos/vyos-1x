@@ -34,6 +34,7 @@ from vyos.utils.file import read_file
 from vyos.utils.dict import dict_search
 from vyos.utils.process import cmdl
 from vyos.utils.process import process_named_running
+from vyos.utils.process import rc_cmd
 from vyos.utils.network import get_interface_config
 from vyos.utils.network import get_interface_vrf
 from vyos.utils.network import get_vrf_pids
@@ -166,6 +167,7 @@ def is_mirrored_to(interface, mirror_if, qdisc, action='mirror') -> bool:
 class BasicInterfaceTest:
     class TestCase(VyOSUnitTestSHIM.TestCase):
         _test_dhcp = False
+        _test_dhcp_vlan_qinq_link_down_up = False
         _test_eapol = False
         _test_ip = False
         _test_mtu = False
@@ -1070,6 +1072,46 @@ class BasicInterfaceTest:
                     ifname = f'{interface}.{vlan}'
                     self.assertEqual(Interface(ifname).get_admin_state(), 'down')
 
+        def test_dhcp_client_vlan_link_down_up(self):
+            # T9678: vyos-netlinkd stops the DHCP client of a VLAN interface
+            # going down and must start it again once the interface is up.
+            # It never did for QinQ, whose CLI path missed the config lookup.
+            if not self._test_dhcp_vlan_qinq_link_down_up:
+                self.skipTest(MSG_TESTCASE_UNSUPPORTED)
+
+            if self._test_qinq:
+                vlan, suffix = ['vif-s', '40', 'vif-c', '41'], '.40.41'
+            else:
+                vlan, suffix = ['vif', '40'], '.40'
+
+            for interface in self._interfaces:
+                base = self._base_path + [interface]
+                for option in self._options.get(interface, []):
+                    self.cli_set(base + option.split())
+                self.cli_set(base + vlan + ['address', 'dhcp'])
+
+            self.cli_commit()
+
+            # Only a VLAN interface whose lower interface has carrier comes up
+            vifs = [f'{x}{suffix}' for x in self._interfaces]
+            _, vifs = self.wait_for_result(
+                lambda: [x for x in vifs if read_file(f'/sys/class/net/{x}/operstate') == 'up'],
+                lambda up: len(up) == len(vifs))
+            if not vifs:
+                self.skipTest('No VLAN interface with carrier')
+
+            def unit_state(vif):
+                return rc_cmd(f'systemctl is-active dhclient@{vif}.service')[1]
+
+            for vif in vifs:
+                self.assertTrue(self.wait_for_result(lambda v=vif: unit_state(v), 'active')[0])
+
+                rc_cmd(f'sudo ip link set dev {vif} down')
+                self.assertTrue(self.wait_for_result(lambda v=vif: unit_state(v), 'inactive')[0])
+
+                rc_cmd(f'sudo ip link set dev {vif} up')
+                self.assertTrue(self.wait_for_result(lambda v=vif: unit_state(v), 'active')[0],
+                                f'dhclient@{vif} not restarted after link down/up')
 
         def test_vif_s_8021ad_vlan_interfaces(self):
             # XXX: This testcase is not allowed to run as first testcase, reason

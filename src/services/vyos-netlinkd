@@ -199,9 +199,8 @@ def _handle_dhcp_events(operstate: Optional[str], ifname: str) -> None:
         v6_restart = False
         interface_path = Section.get_config_path(ifname, delimiter='.')
 
-        config_dict = op_mode_config_dict(
-            ['interfaces'], key_mangling=('-', '_'), get_first_key=True
-        )
+        # No key mangling: interface_path holds CLI node names (vif-s, vif-c)
+        config_dict = op_mode_config_dict(['interfaces'], get_first_key=True)
 
         if tmp := dict_search(f'{interface_path}.address', config_dict):
             # Always (re-)start the DHCP(v6) client service. If the DHCP(v6) client
@@ -217,7 +216,7 @@ def _handle_dhcp_events(operstate: Optional[str], ifname: str) -> None:
             if 'dhcpv6' in tmp:
                 v6_restart = True
 
-        if dict_search(f'{interface_path}.dhcpv6_options.pd', config_dict):
+        if dict_search(f'{interface_path}.dhcpv6-options.pd', config_dict):
             v6_restart = True
 
         if v6_restart:
