@@ -435,16 +435,20 @@ class VRFTest(VyOSUnitTestSHIM.TestCase):
         vrf = 'refd'
         leak = 'refd_leak'
         dummy = 'dum7000'
-        self._cleanup_paths.extend([
-            ['interfaces', 'dummy', dummy],
-            ['service', 'ntp', 'vrf'],
-            ['policy', 'route', 'refd_route'],
-            ['protocols', 'static', 'route', '10.70.0.0/24'],
-        ])
+        self._cleanup_paths.extend(
+            [
+                ['interfaces', 'dummy', dummy],
+                ['service', 'ntp', 'vrf'],
+                ['policy', 'route', 'refd_route'],
+                ['protocols', 'static', 'route', '10.70.0.0/24'],
+            ]
+        )
 
         self.cli_set(base_path + ['name', vrf, 'table', '7000'])
         self.cli_set(base_path + ['name', leak, 'table', '7001'])
-        self.cli_set(['policy', 'route', 'refd_route', 'rule', '10', 'action', 'accept'])
+        self.cli_set(
+            ['policy', 'route', 'refd_route', 'rule', '10', 'action', 'accept']
+        )
 
         # Leaves with an error-level dependency on kind "vrf"
         references = [
@@ -452,8 +456,18 @@ class VRFTest(VyOSUnitTestSHIM.TestCase):
             ['service', 'ntp', 'vrf'],
             ['policy', 'route', 'refd_route', 'rule', '10', 'set', 'vrf'],
             ['protocols', 'static', 'route', '10.70.0.0/24', 'interface', dummy, 'vrf'],
-            base_path + ['name', leak, 'protocols', 'static', 'route',
-                         '10.71.0.0/24', 'next-hop', '192.0.2.1', 'vrf'],
+            base_path
+            + [
+                'name',
+                leak,
+                'protocols',
+                'static',
+                'route',
+                '10.71.0.0/24',
+                'next-hop',
+                '192.0.2.1',
+                'vrf',
+            ],
         ]
         for path in references:
             self.cli_set(path + [vrf])
@@ -465,8 +479,12 @@ class VRFTest(VyOSUnitTestSHIM.TestCase):
         for path in references:
             command = ' '.join(path)
             with self.subTest(reference=command):
-                self.assertRegex(str(err.exception), wrapped_error_regex(
-                    f'"vrf name {vrf}" is required by: "{command}"'))
+                self.assertRegex(
+                    str(err.exception),
+                    wrapped_error_regex(
+                        f'"vrf name {vrf}" is required by: "{command}"'
+                    ),
+                )
 
         # The VRF delete is still pending - dropping the references in the
         # same commit lets it through
@@ -490,8 +508,10 @@ class VRFTest(VyOSUnitTestSHIM.TestCase):
         self.cli_delete(base_path + ['name', vrf])
         output = self.cli_commit()
         command = ' '.join(reference)
-        self.assertRegex(output, wrapped_error_regex(
-            f'"vrf name {vrf}" is referenced by: "{command}"'))
+        self.assertRegex(
+            output,
+            wrapped_error_regex(f'"vrf name {vrf}" is referenced by: "{command}"'),
+        )
         self.assertFalse(interface_exists(vrf))
 
     def test_vrf_disable_forwarding(self):
