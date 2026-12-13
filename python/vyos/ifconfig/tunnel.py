@@ -166,7 +166,8 @@ class TunnelIf(Interface):
         interface setup code and provide a single point of entry when working
         on any interface. """
         # Adjust iproute2 tunnel parameters if necessary
-        self._change_options()
+        if 'options_changed' in config:
+            self._change_options()
 
         # IP Multicast
         tmp = dict_search('enable_multicast', config)
