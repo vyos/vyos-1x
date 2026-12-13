@@ -237,15 +237,16 @@ import json
 import traceback
 import re
 import logging
+import threading
 import zmq
 
 from voluptuous import Schema, MultipleInvalid, Required, Any
 from collections import OrderedDict
+from vyos import dns_filtering
 from vyos.utils.file import makedir
 from vyos.utils.permission import chmod_755
-from vyos.utils.process import popen
 from vyos.utils.process import process_named_running
-from vyos.template import render
+from vyos.template import render, render_atomic
 
 debug = True
 
@@ -406,18 +407,52 @@ def validate_schema(data):
             f'op: "{data["op"]}", type: "{data["type"]}"'))
 
 
-def pdns_rec_control(command):
+# rec_control commands whose input changed but have not been acknowledged yet.
+PDNS_REC_PENDING = {}
+PDNS_REC_PENDING_LOCK = threading.Lock()
+PDNS_REC_RELOAD_EVENT = threading.Event()
+
+def pdns_rec_control(command, timeout):
     if not process_named_running('pdns_recursor'):
         logger.info(f'pdns_recursor not running, not sending "{command}"')
-        return
+        return True
 
     logger.info(f'Running "rec_control {command}"')
-    (ret,ret_code) = popen((
-            f"rec_control --socket-dir={PDNS_REC_RUN_DIR} {command}"))
-    if ret_code > 0:
-        logger.exception((
-            f'"rec_control {command}" failed with exit status {ret_code}, '
-            f'output: "{ret}"'))
+    try:
+        dns_filtering.socket_output(
+            ['rec_control', f'--socket-dir={PDNS_REC_RUN_DIR}', f'--timeout={timeout}',
+             command], timeout=timeout)
+        return True
+    except dns_filtering.FilteringError as error:
+        logger.warning('rec_control %s failed; retrying on the next apply: %s', command, error)
+        return False
+
+
+def _reload_recursors():
+    while True:
+        PDNS_REC_RELOAD_EVENT.wait()
+        PDNS_REC_RELOAD_EVENT.clear()
+        with PDNS_REC_PENDING_LOCK:
+            pending = dict(PDNS_REC_PENDING)
+        if not pending:
+            continue
+
+        try:
+            with dns_filtering.recursor_reload_lock(timeout=10):
+                if 'reload-lua-config' in pending:
+                    if not pdns_rec_control('reload-lua-config', timeout=60):
+                        continue
+                    with PDNS_REC_PENDING_LOCK:
+                        if PDNS_REC_PENDING.get('reload-lua-config') == pending['reload-lua-config']:
+                            PDNS_REC_PENDING.pop('reload-lua-config', None)
+                if 'reload-zones' in pending:
+                    if not pdns_rec_control('reload-zones', timeout=10):
+                        continue
+                    with PDNS_REC_PENDING_LOCK:
+                        if PDNS_REC_PENDING.get('reload-zones') == pending['reload-zones']:
+                            PDNS_REC_PENDING.pop('reload-zones', None)
+        except dns_filtering.FilteringError as error:
+            logger.warning('Recursor reload deferred to the next apply: %s', error)
 
 def make_resolv_conf(state):
     logger.info(f"Writing {RESOLV_CONF_FILE}")
@@ -436,14 +471,24 @@ def make_pdns_rec_conf(state):
     makedir(PDNS_REC_RUN_DIR, user=PDNS_REC_USER_GROUP, group=PDNS_REC_USER_GROUP)
     chmod_755(PDNS_REC_RUN_DIR)
 
-    render(PDNS_REC_LUA_CONF_FILE,
-            'dns-forwarding/recursor.vyos-hostsd.conf.lua.j2',
-            state, user=PDNS_REC_USER_GROUP, group=PDNS_REC_USER_GROUP)
+    for path, template, command in (
+            (PDNS_REC_LUA_CONF_FILE, 'dns-forwarding/recursor.vyos-hostsd.conf.lua.j2',
+             'reload-lua-config'),
+            (PDNS_REC_ZONES_FILE, 'dns-forwarding/recursor.forward-zones.conf.j2',
+             'reload-zones')):
+        before = read_optional(path)
+        render_atomic(path, template, state, user=PDNS_REC_USER_GROUP,
+                      group=PDNS_REC_USER_GROUP)
+        if read_optional(path) != before:
+            with PDNS_REC_PENDING_LOCK:
+                PDNS_REC_PENDING[command] = PDNS_REC_PENDING.get(command, 0) + 1
 
-    logger.info(f"Writing {PDNS_REC_ZONES_FILE}")
-    render(PDNS_REC_ZONES_FILE,
-            'dns-forwarding/recursor.forward-zones.conf.j2',
-            state, user=PDNS_REC_USER_GROUP, group=PDNS_REC_USER_GROUP)
+def read_optional(path):
+    try:
+        with open(path, 'rb') as source:
+            return source.read()
+    except FileNotFoundError:
+        return None
 
 def set_host_name(state, data):
     if data['host_name']:
@@ -587,8 +632,10 @@ def handle_message(msg):
         make_resolv_conf(STATE)
         make_hosts(STATE)
         make_pdns_rec_conf(STATE)
-        pdns_rec_control('reload-lua-config')
-        pdns_rec_control('reload-zones')
+        with PDNS_REC_PENDING_LOCK:
+            pending = bool(PDNS_REC_PENDING)
+        if pending:
+            PDNS_REC_RELOAD_EVENT.set()
         logger.info("Success")
         result = {'message': f'Applied {STATE["changes"]} changes'}
         STATE['changes'] = 0
@@ -620,6 +667,7 @@ if __name__ == '__main__':
     o_mask = os.umask(0o000)
     socket.bind(SOCKET_PATH)
     os.umask(o_mask)
+    threading.Thread(target=_reload_recursors, daemon=True).start()
 
     while True:
         #  Wait for next request from client

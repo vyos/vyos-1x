@@ -15,6 +15,7 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import re
+import subprocess
 import unittest
 
 from base_vyostest_shim import VyOSUnitTestSHIM
@@ -69,6 +70,64 @@ class TestServicePowerDNS(VyOSUnitTestSHIM.TestCase):
         self.assertFalse(process_named_running(PROCESS_NAME))
         # always forward to base class
         super().tearDown()
+
+    def test_filtering_reload_and_removal_preserve_resolver(self):
+        zone = 'dns-filtering.example'
+        name = f'ads.{zone}'
+        exception = f'needed.{zone}'
+        nonexistent = f'missing.{zone}'
+        wildcard_base = f'sub.{zone}'
+        wildcard_name = f'nested.{wildcard_base}'
+        self.cli_set(base_path + ['allow-from', '127.0.0.1/32'])
+        for record in ('ads', 'needed', 'sub', 'nested.sub'):
+            self.cli_set(base_path + ['authoritative-domain', zone, 'records',
+                                      'a', record, 'address', '192.0.2.10'])
+        self.cli_commit()
+        filtering = base_path + ['filtering']
+
+        def check_answer(qname, status, blocked=False):
+            answer = subprocess.check_output(
+                ['dig', '@127.0.0.1', qname, 'A', '+edns=0', '+tries=1',
+                 '+time=1', '+noall', '+comments'], text=True, timeout=3)
+            self.assertIn(f'status: {status},', answer)
+            self.assertEqual(bool(re.search(r'^; EDE: 15\b', answer, re.MULTILINE)),
+                             blocked, answer)
+
+        def control(*args):
+            return subprocess.check_output(
+                ['rec_control', f'--config-dir={PDNS_REC_RUN_DIR}', *args],
+                stderr=subprocess.STDOUT, text=True, timeout=10)
+
+        def pid():
+            return subprocess.check_output(
+                ['systemctl', 'show', '--property=MainPID', '--value', 'pdns-recursor.service'],
+                text=True, timeout=10).strip()
+
+        previous = pid()
+        self.assertNotIn(previous, ('0', ''))
+        check_answer(name, 'NOERROR')
+        check_answer(wildcard_name, 'NOERROR')
+        self.cli_set(filtering + ['block-domain', name])
+        self.cli_set(filtering + ['block-domain', exception])
+        self.cli_set(filtering + ['block-domain', f'*.{wildcard_base}'])
+        self.cli_set(filtering + ['allow-domain', exception])
+        self.cli_commit()
+        self.assertEqual(pid(), previous)
+        self.assertIn(f'{name}.', control('dump-rpz', 'vyos-block', '-'))
+        check_answer(name, 'NXDOMAIN', blocked=True)
+        check_answer(exception, 'NOERROR')
+        check_answer(nonexistent, 'NXDOMAIN')
+        check_answer(wildcard_base, 'NOERROR')
+        check_answer(wildcard_name, 'NXDOMAIN', blocked=True)
+        check_answer(name, 'NXDOMAIN', blocked=True)
+        self.cli_delete(filtering)
+        self.cli_commit()
+        self.assertEqual(pid(), previous)
+        check_answer(name, 'NOERROR')
+        check_answer(wildcard_name, 'NOERROR')
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            control('dump-rpz', 'vyos-block', '-')
+        self.assertIn('No RPZ zone named vyos-block', error.exception.output)
 
     def test_basic_forwarding(self):
         # Check basic DNS forwarding settings

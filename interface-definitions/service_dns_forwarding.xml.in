@@ -80,6 +80,88 @@
                 </properties>
                 <defaultValue>process-no-validate</defaultValue>
               </leafNode>
+              <node name="filtering">
+                <properties>
+                  <help>DNS Response Policy Zones (RPZ) and local domain rules</help>
+                </properties>
+                <children>
+                  <tagNode name="list">
+                    <properties>
+                      <help>Named RPZ feed</help>
+                      <valueHelp>
+                        <format>txt</format>
+                        <description>Feed name using lowercase letters, digits, and hyphens</description>
+                      </valueHelp>
+                      <constraint>
+                        <regex>[a-z0-9][a-z0-9-]{0,31}</regex>
+                      </constraint>
+                    </properties>
+                    <children>
+                      <leafNode name="url">
+                        <properties>
+                          <help>Direct HTTPS URL of an RPZ feed</help>
+                          <valueHelp>
+                            <format>txt</format>
+                            <description>HTTPS URL on port 443 without redirects</description>
+                          </valueHelp>
+                        </properties>
+                      </leafNode>
+                      <leafNode name="update-interval">
+                        <properties>
+                          <help>Minimum interval between feed updates in minutes</help>
+                          <valueHelp>
+                            <format>u32:5-10080</format>
+                            <description>Minutes between feed update attempts</description>
+                          </valueHelp>
+                          <constraint>
+                            <validator name="numeric" argument="--range 5-10080"/>
+                          </constraint>
+                        </properties>
+                        <defaultValue>480</defaultValue>
+                      </leafNode>
+                      <leafNode name="max-size">
+                        <properties>
+                          <help>Maximum downloaded feed size in MiB</help>
+                          <valueHelp>
+                            <format>u32:1-32</format>
+                            <description>Maximum feed download size in MiB</description>
+                          </valueHelp>
+                          <constraint>
+                            <validator name="numeric" argument="--range 1-32"/>
+                          </constraint>
+                        </properties>
+                        <defaultValue>32</defaultValue>
+                      </leafNode>
+                      <leafNode name="disable">
+                        <properties>
+                          <help>Disable this feed without removing its settings</help>
+                          <valueless/>
+                        </properties>
+                      </leafNode>
+                    </children>
+                  </tagNode>
+                  <leafNode name="allow-domain">
+                    <properties>
+                      <help>Allow a domain or wildcard domain through the RPZ policy</help>
+                      <valueHelp>
+                        <format>txt</format>
+                        <description>Domain name or wildcard such as *.example.com</description>
+                      </valueHelp>
+                      <multi/>
+                    </properties>
+                  </leafNode>
+                  <leafNode name="block-domain">
+                    <properties>
+                      <help>Block a domain or wildcard domain using NXDOMAIN</help>
+                      <valueHelp>
+                        <format>txt</format>
+                        <description>Domain name or wildcard such as *.example.com</description>
+                      </valueHelp>
+                      <multi/>
+                    </properties>
+                  </leafNode>
+                </children>
+              </node>
               <tagNode name="domain">
                 <properties>
                   <help>Domain to forward to a custom DNS server</help>
