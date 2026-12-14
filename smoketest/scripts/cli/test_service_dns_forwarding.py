@@ -95,7 +95,7 @@ class TestServicePowerDNS(VyOSUnitTestSHIM.TestCase):
 
         def control(*args):
             return subprocess.check_output(
-                ['rec_control', f'--config-dir={PDNS_REC_RUN_DIR}', *args],
+                ['sudo', '-n', 'rec_control', f'--config-dir={PDNS_REC_RUN_DIR}', *args],
                 stderr=subprocess.STDOUT, text=True, timeout=10)
 
         def pid():
