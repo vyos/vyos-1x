@@ -17,7 +17,6 @@
 # These run on images without QAT hardware.
 
 import os
-import re
 import unittest
 
 from subprocess import run
@@ -42,16 +41,6 @@ class TestQATKernel(unittest.TestCase):
 
 
 class TestQATOpMode(unittest.TestCase):
-    def test_options_use_hyphens(self):
-        # The op-mode XML calls this script with hyphenated options
-        with open(op_mode_script) as f:
-            source = f.read()
-
-        options = re.findall(r'add_argument\(\s*["\'](--[^"\']+)', source)
-        self.assertTrue(options)
-        for option in options:
-            self.assertNotIn('_', option, f'{option} must use hyphens')
-
     def test_dev_list_option_accepted(self):
         # Completion helper for "show system acceleration qat device <tab>"
         result = run([op_mode_script, '--dev-list'], stdout=PIPE, stderr=PIPE)

@@ -13,6 +13,7 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import os
+import re
 import tempfile
 import unittest
 
@@ -179,3 +180,18 @@ class TestQATDiscovery(unittest.TestCase):
             [algorithm['driver'] for algorithm in algorithms],
             ['qat_aes_cbc_hmac_sha256', 'pkcs1pad(qat-rsa,sha256)'],
         )
+
+
+class TestQATOpModeOptions(unittest.TestCase):
+    def test_options_use_hyphens(self):
+        # The op-mode XML calls this script with hyphenated options
+        script = os.path.join(
+            os.path.dirname(__file__), '..', 'op_mode', 'show_acceleration.py'
+        )
+        with open(script) as f:
+            source = f.read()
+
+        options = re.findall(r'add_argument\(\s*["\'](--[^"\']+)', source)
+        self.assertTrue(options)
+        for option in options:
+            self.assertNotIn('_', option, f'{option} must use hyphens')
