@@ -877,11 +877,16 @@ def apply_barrier():
     """Prevent worker publication while conf-mode and hostsd apply DNS changes."""
     pid = os.getpid()
     start_time = _process_start_time(pid)
-    with publication_lock():
-        current = _read_apply_barrier()
-        if current and current['pid'] != pid:
-            raise FilteringError('Another DNS configuration apply is in progress')
-        _write_json(BARRIER_FILE, {'pid': pid, 'start_time': start_time, 'boot_id': _boot_id()})
+    # Drain a worker reload before publishing the barrier. Both reload admission
+    # and barrier entry take the resolver lock before the publication lock.
+    with recursor_reload_lock(timeout=ACTIVATION_TIMEOUT + LOCK_TIMEOUT):
+        with publication_lock():
+            current = _read_apply_barrier()
+            if current and current['pid'] != pid:
+                raise FilteringError('Another DNS configuration apply is in progress')
+            _write_json(BARRIER_FILE, {
+                'pid': pid, 'start_time': start_time, 'boot_id': _boot_id(),
+            })
     try:
         yield
     finally:

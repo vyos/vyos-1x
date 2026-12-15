@@ -12,10 +12,12 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
+from contextlib import contextmanager
 import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -879,6 +881,42 @@ ads.example.feed.example. 60 IN CNAME .
         with dns_filtering.apply_barrier():
             barrier = dns_filtering._read_apply_barrier()
             self.assertEqual(barrier['pid'], os.getpid())
+        self.assertIsNone(dns_filtering._read_apply_barrier())
+
+    def test_apply_barrier_waits_for_reload_admission_lock(self):
+        lock_requested = threading.Event()
+        allow_lock = threading.Event()
+        barrier_entered = threading.Event()
+        failures = []
+
+        @contextmanager
+        def held_reload_lock(timeout):
+            self.assertEqual(timeout, dns_filtering.ACTIVATION_TIMEOUT
+                             + dns_filtering.LOCK_TIMEOUT)
+            lock_requested.set()
+            if not allow_lock.wait(5):
+                raise TimeoutError('test did not release reload lock')
+            yield
+
+        def apply():
+            try:
+                with dns_filtering.apply_barrier():
+                    barrier_entered.set()
+            except Exception as error:
+                failures.append(error)
+
+        with patch.object(dns_filtering, 'recursor_reload_lock', held_reload_lock):
+            worker = threading.Thread(target=apply)
+            worker.start()
+            self.assertTrue(lock_requested.wait(5))
+            self.assertIsNone(dns_filtering._read_apply_barrier())
+            self.assertFalse(barrier_entered.is_set())
+            allow_lock.set()
+            self.assertTrue(barrier_entered.wait(5))
+            worker.join(timeout=5)
+
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(failures, [])
         self.assertIsNone(dns_filtering._read_apply_barrier())
 
     def test_publication_lock_and_control_output_have_deadlines(self):
