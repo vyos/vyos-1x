@@ -412,6 +412,7 @@ PDNS_REC_PENDING = {}
 PDNS_REC_PENDING_LOCK = threading.Lock()
 PDNS_REC_RELOAD_EVENT = threading.Event()
 PDNS_REC_RETRY_MAX = 60
+PDNS_REC_RELOAD_COMMANDS = (('reload-lua-config', 60), ('reload-zones', 10))
 
 def _queue_recursor_reload(command):
     with PDNS_REC_PENDING_LOCK:
@@ -435,15 +436,17 @@ def pdns_rec_control(command, timeout):
 
 def _run_pending_reloads(pending):
     """Send each pending command once; return False if any must be retried."""
-    for command, timeout in (('reload-lua-config', 60), ('reload-zones', 10)):
+    done = True
+    for command, timeout in PDNS_REC_RELOAD_COMMANDS:
         if command not in pending:
             continue
         if not pdns_rec_control(command, timeout=timeout):
-            return False
+            done = False
+            continue
         with PDNS_REC_PENDING_LOCK:
             if PDNS_REC_PENDING.get(command) == pending[command]:
                 PDNS_REC_PENDING.pop(command, None)
-    return True
+    return done
 
 
 def _reload_recursors():
@@ -460,7 +463,7 @@ def _reload_recursors():
         try:
             with dns_filtering.recursor_reload_lock(timeout=10):
                 done = _run_pending_reloads(pending)
-        except dns_filtering.FilteringError as error:
+        except (OSError, dns_filtering.FilteringError) as error:
             logger.warning('Recursor reload lock unavailable: %s', error)
             done = False
         if done:
@@ -685,6 +688,10 @@ if __name__ == '__main__':
     o_mask = os.umask(0o000)
     socket.bind(SOCKET_PATH)
     os.umask(o_mask)
+    # Files survive a daemon restart, but their reload acknowledgements do not.
+    for command, _ in PDNS_REC_RELOAD_COMMANDS:
+        _queue_recursor_reload(command)
+    PDNS_REC_RELOAD_EVENT.set()
     threading.Thread(target=_reload_recursors, daemon=True).start()
 
     while True:
