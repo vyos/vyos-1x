@@ -59,17 +59,14 @@ class TestServicePowerDNS(VyOSUnitTestSHIM.TestCase):
             self.cli_set(base_path + ['listen-address', address])
 
     def tearDown(self):
-        # Check for running process
-        self.assertTrue(process_named_running(PROCESS_NAME))
-
-        # Delete DNS forwarding configuration
-        self.cli_delete(base_path)
-        self.cli_commit()
-
-        # Check for running process
-        self.assertFalse(process_named_running(PROCESS_NAME))
-        # always forward to base class
-        super().tearDown()
+        was_running = process_named_running(PROCESS_NAME)
+        try:
+            self.cli_delete(base_path)
+            self.cli_commit()
+            self.assertFalse(process_named_running(PROCESS_NAME))
+            self.assertTrue(was_running)
+        finally:
+            super().tearDown()
 
     def test_filtering_reload_and_removal_preserve_resolver(self):
         zone = 'dns-filtering.example'

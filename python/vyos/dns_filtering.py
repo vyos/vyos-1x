@@ -1579,8 +1579,10 @@ def ensure_include(runtime=RUNTIME_DIR):
 
 @contextmanager
 def boot_policy(config, store=STORE_DIR, runtime=RUNTIME_DIR):
-    """Offer compatible offline policies before starting a stopped resolver."""
-    include = Path(runtime) / 'recursor.conf.lua'
+    """Stage policies for startup without losing the rollback baseline."""
+    runtime = Path(runtime)
+    include = runtime / 'recursor.conf.lua'
+    publication = runtime / 'publication.json'
     with publication_lock():
         previous = _optional_file(include)
         try:
@@ -1595,7 +1597,22 @@ def boot_policy(config, store=STORE_DIR, runtime=RUNTIME_DIR):
             zones = local
             logging.warning('DNS filtering: feed policies deferred at boot due to memory headroom')
         lua = render_lua(zones)
-        _write_include(include, lua.encode('ascii'), previous)
+        candidate = lua.encode('ascii')
+        journaled = candidate != previous and _publication_state(runtime) is None
+        if journaled:
+            baseline = (previous or _EMPTY_LUA).decode('ascii')
+            _write_json(publication, {
+                'previous': baseline,
+                'policies': sorted(_policy_names(baseline) | _policy_names(lua)),
+            })
+        try:
+            _write_include(include, candidate, previous)
+        except IncludeRestoreError:
+            raise
+        except (FilteringError, OSError):
+            if journaled:
+                publication.unlink()
+            raise
     started = False
     try:
         yield
@@ -1604,6 +1621,8 @@ def boot_policy(config, store=STORE_DIR, runtime=RUNTIME_DIR):
         if not started:
             with publication_lock():
                 _restore_file(include, previous, 0o644)
+                if journaled:
+                    publication.unlink()
 
 
 def defer_boot_verification(config, runtime=RUNTIME_DIR):
