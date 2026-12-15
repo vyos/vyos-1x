@@ -411,6 +411,11 @@ def validate_schema(data):
 PDNS_REC_PENDING = {}
 PDNS_REC_PENDING_LOCK = threading.Lock()
 PDNS_REC_RELOAD_EVENT = threading.Event()
+PDNS_REC_RETRY_MAX = 60
+
+def _queue_recursor_reload(command):
+    with PDNS_REC_PENDING_LOCK:
+        PDNS_REC_PENDING[command] = PDNS_REC_PENDING.get(command, 0) + 1
 
 def pdns_rec_control(command, timeout):
     if not process_named_running('pdns_recursor'):
@@ -424,35 +429,45 @@ def pdns_rec_control(command, timeout):
              command], timeout=timeout)
         return True
     except dns_filtering.FilteringError as error:
-        logger.warning('rec_control %s failed; retrying on the next apply: %s', command, error)
+        logger.warning('rec_control %s failed: %s', command, error)
         return False
 
 
+def _run_pending_reloads(pending):
+    """Send each pending command once; return False if any must be retried."""
+    for command, timeout in (('reload-lua-config', 60), ('reload-zones', 10)):
+        if command not in pending:
+            continue
+        if not pdns_rec_control(command, timeout=timeout):
+            return False
+        with PDNS_REC_PENDING_LOCK:
+            if PDNS_REC_PENDING.get(command) == pending[command]:
+                PDNS_REC_PENDING.pop(command, None)
+    return True
+
+
 def _reload_recursors():
+    retry = None
     while True:
-        PDNS_REC_RELOAD_EVENT.wait()
+        PDNS_REC_RELOAD_EVENT.wait(retry)
         PDNS_REC_RELOAD_EVENT.clear()
         with PDNS_REC_PENDING_LOCK:
             pending = dict(PDNS_REC_PENDING)
         if not pending:
+            retry = None
             continue
 
         try:
             with dns_filtering.recursor_reload_lock(timeout=10):
-                if 'reload-lua-config' in pending:
-                    if not pdns_rec_control('reload-lua-config', timeout=60):
-                        continue
-                    with PDNS_REC_PENDING_LOCK:
-                        if PDNS_REC_PENDING.get('reload-lua-config') == pending['reload-lua-config']:
-                            PDNS_REC_PENDING.pop('reload-lua-config', None)
-                if 'reload-zones' in pending:
-                    if not pdns_rec_control('reload-zones', timeout=10):
-                        continue
-                    with PDNS_REC_PENDING_LOCK:
-                        if PDNS_REC_PENDING.get('reload-zones') == pending['reload-zones']:
-                            PDNS_REC_PENDING.pop('reload-zones', None)
+                done = _run_pending_reloads(pending)
         except dns_filtering.FilteringError as error:
-            logger.warning('Recursor reload deferred to the next apply: %s', error)
+            logger.warning('Recursor reload lock unavailable: %s', error)
+            done = False
+        if done:
+            retry = None
+        else:
+            retry = min(retry * 2, PDNS_REC_RETRY_MAX) if retry else 1
+            logger.warning('Retrying recursor reload in %d seconds', retry)
 
 def make_resolv_conf(state):
     logger.info(f"Writing {RESOLV_CONF_FILE}")
@@ -461,8 +476,12 @@ def make_resolv_conf(state):
 
 def make_hosts(state):
     logger.info(f"Writing {HOSTS_FILE}")
+    before = read_optional(HOSTS_FILE)
     render(HOSTS_FILE, 'vyos-hostsd/hosts.j2', state,
             user='root', group='root')
+    # Recursor serves /etc/hosts (export-etc-hosts) and rereads it only on reload-zones.
+    if read_optional(HOSTS_FILE) != before:
+        _queue_recursor_reload('reload-zones')
 
 def make_pdns_rec_conf(state):
     logger.info(f"Writing {PDNS_REC_LUA_CONF_FILE}")
@@ -480,8 +499,7 @@ def make_pdns_rec_conf(state):
         render_atomic(path, template, state, user=PDNS_REC_USER_GROUP,
                       group=PDNS_REC_USER_GROUP)
         if read_optional(path) != before:
-            with PDNS_REC_PENDING_LOCK:
-                PDNS_REC_PENDING[command] = PDNS_REC_PENDING.get(command, 0) + 1
+            _queue_recursor_reload(command)
 
 def read_optional(path):
     try:

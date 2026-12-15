@@ -63,9 +63,14 @@ def get_config(config=None):
     except dns_filtering.FilteringError as error:
         raise ConfigError(str(error)) from error
 
-    changed_children = set(get_config_diff(conf).node_changed_children(base))
+    diff = get_config_diff(conf)
+    changed_children = set(diff.node_changed_children(base))
+    # _apply_resolver also reads system name-server (DHCP interface tags), so
+    # the filtering-only shortcut must not hide a change there.
     dns['filtering_only'] = (
-        changed_children == {'filtering'} and dns_filtering.resolver_is_running()
+        changed_children == {'filtering'}
+        and not diff.is_node_changed(['system', 'name-server'])
+        and dns_filtering.resolver_is_running()
     )
 
     # some additions to the default dictionary
