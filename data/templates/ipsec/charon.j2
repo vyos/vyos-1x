@@ -4,7 +4,7 @@ charon {
     # accept_unencrypted_mainmode_messages = no
 
     # Maximum number of half-open IKE_SAs for a single peer IP.
-    # block_threshold = 5
+    block_threshold = {{ options.dos_protection.block_threshold }}
 
     # Whether Certificate Revocation Lists (CRLs) fetched via HTTP or LDAP should
     # be saved under a unique file name derived from the public key of the
@@ -34,7 +34,11 @@ charon {
     # close_ike_on_child_failure = no
 
     # Number of half-open IKE_SAs that activate the cookie mechanism.
-    # cookie_threshold = 10
+    cookie_threshold = {{ options.dos_protection.cookie_threshold }}
+
+    # Number of half-open IKE_SAs for a single peer IP that activate the cookie
+    # mechanism.
+    cookie_threshold_ip = {{ options.dos_protection.cookie_threshold_per_peer }}
 
     # Delete CHILD_SAs right after they got successfully rekeyed (IKEv1 only).
     # delete_rekeyed = no
@@ -77,7 +81,7 @@ charon {
     # group =
 
     # Timeout in seconds for connecting IKE_SAs (also see IKE_SA_INIT DROPPING).
-    # half_open_timeout = 30
+    half_open_timeout = {{ options.dos_protection.half_open_timeout }}
 
     # Enable hash and URL support.
     # hash_and_url = no
@@ -108,10 +112,10 @@ charon {
 
     # Limit new connections based on the current number of half open IKE_SAs,
     # see IKE_SA_INIT DROPPING in strongswan.conf(5).
-    # init_limit_half_open = 0
+    init_limit_half_open = {{ options.dos_protection.init_limit_half_open }}
 
     # Limit new connections based on the number of queued jobs.
-    # init_limit_job_load = 0
+    init_limit_job_load = {{ options.dos_protection.init_limit_job_load }}
 
     # Causes charon daemon to ignore IKE initiation requests.
     # initiator_only = no
@@ -248,7 +252,7 @@ charon {
     # signature_authentication_constraints = yes
 
     # Number of worker threads in charon.
-    # threads = 16
+    threads = {{ options.threads }}
 
     # Name of the user the daemon changes to after startup.
     # user =
