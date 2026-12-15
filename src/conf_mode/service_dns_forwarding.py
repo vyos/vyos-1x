@@ -70,7 +70,6 @@ def get_config(config=None):
     dns['filtering_only'] = (
         changed_children == {'filtering'}
         and not diff.is_node_changed(['system', 'name-server'])
-        and dns_filtering.resolver_is_running()
     )
 
     # some additions to the default dictionary
@@ -344,19 +343,16 @@ def _systemctl(*args, timeout=30, optional=False):
         return False
 
 
-def _apply_filtering(dns, filtering, previous, verify_loaded=False,
-                     deferred=frozenset()):
+def _apply_filtering(filtering, verify_loaded=False):
     try:
-        if dns['filtering_only'] or any(filtering.values()) or previous is not None:
-            dns_filtering.reconcile(
-                filtering,
-                configure=True,
-                reload_config=not verify_loaded,
-                verify_loaded=verify_loaded,
-                deferred=deferred,
-            )
+        dns_filtering.reconcile(
+            filtering,
+            configure=True,
+            reload_config=not verify_loaded,
+            verify_loaded=verify_loaded,
+        )
     except (OSError, dns_filtering.FilteringError) as error:
-        if not boot_configuration_complete():
+        if any(filtering.values()) and not boot_configuration_complete():
             print(f'Warning: DNS filtering verification deferred during boot: {error}')
             dns_filtering.defer_boot_verification(filtering)
         else:
@@ -389,25 +385,20 @@ def _apply(dns):
 
     filtering = dns['filtering_config']
     if dns['filtering_only']:
-        _apply_filtering(dns, filtering, previous)
+        _apply_filtering(filtering)
     else:
         _systemctl('daemon-reload')
         _apply_resolver(dns)
-        starting = not dns_filtering.resolver_is_running()
-        deferred = frozenset()
-        if starting and any(filtering.values()):
-            with dns_filtering.boot_policy(filtering) as deferred:
-                with dns_filtering.recursor_reload_lock(timeout=30):
+        manage_filtering = any(filtering.values()) or previous is not None or invalid_desired
+        with dns_filtering.recursor_reload_lock(timeout=30):
+            starting = not dns_filtering.resolver_is_running()
+            if starting and manage_filtering:
+                with dns_filtering.boot_policy(filtering):
                     _systemctl('reload-or-restart', systemd_service, timeout=120)
-        else:
-            with dns_filtering.recursor_reload_lock(timeout=30):
+            else:
                 _systemctl('reload-or-restart', systemd_service, timeout=120)
-        if invalid_desired and not any(filtering.values()):
-            dns_filtering.reconcile(filtering, reload_config=False, configure=True)
-        else:
-            _apply_filtering(dns, filtering, previous,
-                             verify_loaded=starting or filtering == previous,
-                             deferred=deferred)
+        if manage_filtering:
+            _apply_filtering(filtering, verify_loaded=starting or filtering == previous)
 
 
 def _apply_resolver(dns):
@@ -468,6 +459,8 @@ def _schedule_filtering_timer(dns):
 def apply(dns):
     try:
         with dns_filtering.apply_barrier():
+            if dns and dns['filtering_only'] and not dns_filtering.resolver_is_running():
+                dns['filtering_only'] = False
             _generate_config(dns)
             _apply(dns)
             _schedule_filtering_timer(dns)

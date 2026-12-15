@@ -129,6 +129,20 @@ class TestServicePowerDNS(VyOSUnitTestSHIM.TestCase):
             control('dump-rpz', 'vyos-block', '-')
         self.assertIn('No RPZ zone named vyos-block', error.exception.output)
 
+        self.cli_set(filtering + ['block-domain', name])
+        self.cli_commit()
+        check_answer(name, 'NXDOMAIN', blocked=True)
+        subprocess.run(['sudo', '-n', 'systemctl', 'stop', 'pdns-recursor.service'],
+                       check=True, timeout=30)
+        self.assertEqual(pid(), '0')
+        self.cli_delete(filtering)
+        self.cli_commit()
+        self.assertNotIn(pid(), ('0', ''))
+        check_answer(name, 'NOERROR')
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            control('dump-rpz', 'vyos-block', '-')
+        self.assertIn('No RPZ zone named vyos-block', error.exception.output)
+
     def test_basic_forwarding(self):
         # Check basic DNS forwarding settings
         cache_size = '20'

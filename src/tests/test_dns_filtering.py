@@ -388,20 +388,23 @@ ads.example.feed.example. 60 IN CNAME .
             dns_filtering._write_json(store / 'manifest.json', manifest)
 
             with patch.object(dns_filtering, '_available_memory', return_value=0):
-                with dns_filtering.boot_policy(config, store, runtime) as deferred:
+                with dns_filtering.boot_policy(config, store, runtime):
                     pass
-            self.assertEqual(deferred, {'sample'})
-            include = (runtime / 'recursor.conf.lua').read_text()
-            self.assertEqual([zone[0] for zone in dns_filtering._lua_zones(include)],
+            include = runtime / 'recursor.conf.lua'
+            supplied = include.read_text()
+            self.assertEqual([zone[0] for zone in dns_filtering._lua_zones(supplied)],
                              ['vyos-block'])
 
             with (patch.object(dns_filtering, '_process_epoch', return_value='epoch'),
                   patch.object(dns_filtering, 'socket_output') as control):
-                zones = dns_filtering.reconcile(
-                    config, store, runtime, self._local_dump(runtime, b'local.example'),
-                    verify_loaded=True, configure=True, deferred=deferred)
+                for operation in ('startup', 'forwarding-only apply'):
+                    with self.subTest(operation=operation):
+                        zones = dns_filtering.reconcile(
+                            config, store, runtime, self._local_dump(runtime, b'local.example'),
+                            verify_loaded=True, configure=True)
+                        self.assertEqual([zone[0] for zone in zones], ['vyos-block'])
+                        self.assertEqual(include.read_text(), supplied)
             control.assert_not_called()
-            self.assertEqual([zone[0] for zone in zones], ['vyos-block'])
             self.assertEqual(dns_filtering._read_desired(runtime / 'desired.json'), config)
             manifest = dns_filtering._load_manifest(store / 'manifest.json')
             self.assertNotIn('process_epoch', manifest)

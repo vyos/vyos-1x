@@ -1328,12 +1328,8 @@ def _activation_memory_required(previous, zones, initial_load=False):
 
 def reconcile(config, store=STORE_DIR, runtime=RUNTIME_DIR, dump=_zone_dump,
               reload_config=True, verify_loaded=False, activate_pending=False,
-              configure=False, generation=None, deferred=frozenset()):
-    """Publish and verify one complete managed policy set; restore on failure.
-
-    Policies named in deferred were left out of the include for lack of memory;
-    the published set is then incomplete and the worker retries it later.
-    """
+              configure=False, generation=None):
+    """Verify the include loaded by the service, or publish and verify a new one."""
     runtime = Path(runtime)
     desired_path = runtime / 'desired.json'
     manifest_path = Path(store) / 'manifest.json'
@@ -1355,9 +1351,16 @@ def reconcile(config, store=STORE_DIR, runtime=RUNTIME_DIR, dump=_zone_dump,
         interrupted = _publication_state(runtime)
         previous = interrupted['previous'] if interrupted else actual
         zones = _managed_zones(config, manifest, runtime, store, activate_pending, publish=False)
-        if deferred:
-            zones = [zone for zone in zones if zone[0] not in deferred]
-        candidate = render_lua(zones)
+        incomplete = False
+        if verify_loaded:
+            if actual_bytes is None:
+                raise FilteringError('The loaded DNS filtering include is missing')
+            supplied = _lua_zones(actual)
+            incomplete = supplied != zones
+            zones = supplied
+            candidate = actual
+        else:
+            candidate = render_lua(zones)
         candidate_bytes = candidate.encode('ascii')
         reload_required = (reload_config and not verify_loaded
                            and (interrupted is not None or candidate != actual))
@@ -1390,15 +1393,16 @@ def reconcile(config, store=STORE_DIR, runtime=RUNTIME_DIR, dump=_zone_dump,
         token = uuid4().hex
         _write_json(publication, {'previous': previous, 'policies': sorted(possible),
                                   'token': token})
-        try:
-            _write_include(lua_include, candidate_bytes, actual_bytes)
-        except IncludeRestoreError:
-            # Keep the journal so recovery reloads the previous policy set.
-            raise
-        except (FilteringError, OSError):
-            if not interrupted:
-                publication.unlink(missing_ok=True)
-            raise
+        if not verify_loaded:
+            try:
+                _write_include(lua_include, candidate_bytes, actual_bytes)
+            except IncludeRestoreError:
+                # Keep the journal so recovery reloads the previous policy set.
+                raise
+            except (FilteringError, OSError):
+                if not interrupted:
+                    publication.unlink(missing_ok=True)
+                raise
 
     # Reload and witness without the lock: a large policy set takes minutes, and
     # commits and hostsd must not wait for it. Writers recheck ownership below.
@@ -1424,18 +1428,19 @@ def reconcile(config, store=STORE_DIR, runtime=RUNTIME_DIR, dump=_zone_dump,
             loaded = {zone[0]: Path(zone[1]).name for zone in zones}
             if activate_pending:
                 for name in manifest['pending'].keys() & loaded.keys():
-                    manifest['lists'][name] = manifest['pending'].pop(name)
+                    if manifest['pending'][name]['object'] == loaded[name]:
+                        manifest['lists'][name] = manifest['pending'].pop(name)
             now = int(time.time())
             last_loaded = {zone[0]: Path(zone[1]).name for zone in _lua_zones(previous)}
             for name, entry in manifest['lists'].items():
-                if name in loaded:
+                if name in loaded and entry.get('object') == loaded[name]:
                     if (not entry.get('loaded_at') or entry.get('process_epoch') != epoch
                             or last_loaded.get(name) != loaded[name]):
                         entry['loaded_at'] = now
                     entry['process_epoch'] = epoch
                 else:
                     entry.pop('process_epoch', None)
-            if deferred:
+            if incomplete:
                 # Leave the resolver marked unverified so the worker loads the rest.
                 manifest.pop('process_epoch', None)
             else:
@@ -1574,10 +1579,7 @@ def ensure_include(runtime=RUNTIME_DIR):
 
 @contextmanager
 def boot_policy(config, store=STORE_DIR, runtime=RUNTIME_DIR):
-    """Offer compatible offline policies before starting a stopped resolver.
-
-    Yields the names of policies left out because memory headroom is too low.
-    """
+    """Offer compatible offline policies before starting a stopped resolver."""
     include = Path(runtime) / 'recursor.conf.lua'
     with publication_lock():
         previous = _optional_file(include)
@@ -1587,18 +1589,16 @@ def boot_policy(config, store=STORE_DIR, runtime=RUNTIME_DIR):
             logging.warning('DNS filtering: boot cache unavailable: %s', _safe_error_text(error))
             manifest = _empty_manifest()
         zones = _managed_zones(config, manifest, runtime, store, publish=False)
-        required = _activation_memory_required('', zones, initial_load=True)
-        deferred = frozenset()
-        if _available_memory() < required:
-            deferred = frozenset(zone[0] for zone in zones
-                                 if zone[0] not in ('vyos-allow', 'vyos-block'))
-            zones = [zone for zone in zones if zone[0] not in deferred]
+        local = [zone for zone in zones if zone[0] in ('vyos-allow', 'vyos-block')]
+        if len(local) < len(zones) and _available_memory() < _activation_memory_required(
+                '', zones, initial_load=True):
+            zones = local
             logging.warning('DNS filtering: feed policies deferred at boot due to memory headroom')
         lua = render_lua(zones)
         _write_include(include, lua.encode('ascii'), previous)
     started = False
     try:
-        yield deferred
+        yield
         started = True
     finally:
         if not started:
