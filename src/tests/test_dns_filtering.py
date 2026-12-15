@@ -464,6 +464,46 @@ ads.example.feed.example. 60 IN CNAME .
             self.assertEqual(include.read_bytes(), old_include)
             self.assertFalse((runtime / 'publication.json').exists())
 
+    def test_verify_only_preserves_interrupted_feed_rollback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store, runtime = root / 'store', root / 'runtime'
+            config = dns_filtering.normalize_filtering({
+                'list': {'sample': {'url': 'https://example.org/rpz'}},
+            })
+            dns_filtering.prepare(config, store, runtime)
+            _, generation = dns_filtering._read_snapshot(runtime / 'desired.json')
+            manifest_path = store / 'manifest.json'
+            include = runtime / 'recursor.conf.lua'
+
+            def refresh(body):
+                dns_filtering.update_list(
+                    'sample', config, store, lambda *_: {'status': 200, 'body': body},
+                    generation=generation)
+                return dns_filtering._load_manifest(manifest_path)
+
+            manifest = refresh(SAMPLE_RPZ)
+            accepted = manifest['pending'].pop('sample')
+            manifest['lists']['sample'] = accepted
+            dns_filtering._write_json(manifest_path, manifest)
+            dns_filtering._managed_zones(config, manifest, runtime, store)
+            previous = include.read_text()
+            manifest = refresh(SAMPLE_RPZ + b'new.example CNAME .\n')
+            dns_filtering._write_json(runtime / 'publication.json', {
+                'previous': previous, 'policies': ['vyos-sample'],
+            })
+            supplied = dns_filtering._managed_zones(
+                config, manifest, runtime, store, include_pending=True)
+
+            with patch.object(dns_filtering, '_reload_and_verify', return_value='epoch') as verify:
+                dns_filtering.reconcile(config, store, runtime, configure=True, verify_loaded=True)
+            self.assertEqual(verify.call_args.args[0], supplied)
+            self.assertEqual(dns_filtering._publication_state(runtime)['previous'], previous)
+            self.assertTrue((runtime / accepted['object']).is_file())
+            manifest = dns_filtering._load_manifest(manifest_path)
+            self.assertEqual(manifest['lists']['sample']['object'], accepted['object'])
+            self.assertNotIn('process_epoch', manifest)
+
     def _local_dump(self, runtime, name):
         def dump(_policy):
             zones = dns_filtering._lua_zones((runtime / 'recursor.conf.lua').read_text())

@@ -1460,7 +1460,8 @@ def reconcile(config, store=STORE_DIR, runtime=RUNTIME_DIR, dump=_zone_dump,
                 _atomic_write(lua_include, previous_bytes, 0o644)
             except (FilteringError, OSError, ValueError) as restore_error:
                 raise _restore_failed(restore_error) from restore_error
-        else:
+        # An incomplete witness cannot retire the rollback journal or its zone files.
+        if failure is None and not (incomplete and interrupted):
             try:
                 publication.unlink()
                 _prune_store(store, manifest)
