@@ -117,9 +117,6 @@ def get_config(config=None):
     tmp = node_changed(conf, base + ['name'])
     if tmp: container.update({'container_remove': tmp})
 
-    if container and storage_on_overlayfs():
-        container['storage_mount_program'] = podman_mount_program
-
     return container
 
 
@@ -630,16 +627,25 @@ def generate_quadlet_options(name, container_config, host_ident, network_config)
     return out
 
 def generate(container):
+    # Always rendered, even without container config: a podman instance
+    # started without it (e.g. the API service at boot) probes its default
+    # graphroot on the root overlayfs and caches the failure in the shared
+    # runroot. Our containers then fall back to fuse-overlayfs, which sticks
+    # to the storage for good (T9817).
+    storage = {}
+    if storage_on_overlayfs():
+        storage['storage_mount_program'] = podman_mount_program
+    render(config_storage, 'container/storage.conf.j2', storage)
+
     # bail out early - looks like removal from running config
     if not container:
-        for file in [config_containers, config_registry, config_storage]:
+        for file in [config_containers, config_registry]:
             if os.path.exists(file):
                 os.unlink(file)
         return None
 
     render(config_containers, 'container/containers.conf.j2', container)
     render(config_registry, 'container/registries.conf.j2', container)
-    render(config_storage, 'container/storage.conf.j2', container)
 
     if 'network' in container:
         for network, network_config in container['network'].items():
