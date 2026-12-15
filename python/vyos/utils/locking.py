@@ -14,6 +14,7 @@
 # License along with this library.  If not, see <http://www.gnu.org/licenses/>.
 
 import fcntl
+import os
 import re
 import time
 from pathlib import Path
@@ -73,9 +74,14 @@ class Lock:
         try:
             with self.__lock_file_path.open('w') as f:
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                self.__lock_file_path.unlink(missing_ok=True)
+                # Same race as in acquire(): unlink only the file locked
+                # here, not a newer one another process holds
+                if os.path.samestat(
+                    os.fstat(f.fileno()), os.stat(self.__lock_file_path)
+                ):
+                    self.__lock_file_path.unlink()
         except IOError:
-            # If we cannot acquire the lock, it means another process has it, so we do nothing.
+            # Locked by another process, or already unlinked: nothing to do
             pass
 
     def acquire(self, timeout: int = 0) -> None:
@@ -92,8 +98,15 @@ class Lock:
             try:
                 self.__lock_file = self.__lock_file_path.open('w')
                 fcntl.flock(self.__lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                self._is_locked = True
-                return
+                # release() unlinks the file: one opened before that is no
+                # longer at the path, and another process can lock the new one
+                if os.path.samestat(
+                    os.fstat(self.__lock_file.fileno()), os.stat(self.__lock_file_path)
+                ):
+                    self._is_locked = True
+                    return
+                # Closing also drops the lock; try again with the new file
+                self.__lock_file.close()
             except IOError:
                 if timeout > 0 and (time.time() - start_time) >= timeout:
                     if self.__lock_file:

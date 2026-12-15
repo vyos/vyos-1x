@@ -19,7 +19,11 @@ import json
 import typing
 
 from tabulate import tabulate
+from vyos.utils.process import is_systemd_service_active
 from vyos.vpp import VPPControl
+from vyos.vpp import status as vpp_status
+from vyos.vpp.state_check import Mismatch
+from vyos.vpp.state_check import run_checks
 from vyos.vpp.utils import vpp_iface_name_transform
 from vyos.configquery import ConfigTreeQuery
 import vyos.opmode
@@ -513,6 +517,86 @@ def show_runtime(raw: bool):
 @vyos.opmode.verify_cli_exists(['vpp'])
 def show_mode(raw: bool):
     return VPPShow().mode(raw)
+
+
+# -----------------------------
+# show status
+# -----------------------------
+def _problems(mismatches: list[Mismatch]) -> list[dict]:
+    """Convert mismatches to the raw output of 'show vpp status'"""
+    return [
+        {
+            'kind': m.kind,
+            'name': m.name,
+            'problem': m.reason,
+            'expected': m.expected,
+            'actual': m.actual,
+        }
+        for m in mismatches
+    ]
+
+
+def _get_status_raw() -> dict:
+    failure = vpp_status.get_failure('vpp')
+    # The failure handler deletes 'vpp' for a moment and stops VPP: show
+    # 'restarting', not that temporary state
+    if vpp_status.failure_handler_running():
+        return {'status': 'restarting', 'reason': failure.get('reason')}
+
+    config = ConfigTreeQuery()
+    if not config.exists(['vpp']):
+        # Not applied at boot, or the failure handler deleted 'vpp' and could
+        # not add the previous configuration back
+        if failure:
+            status = 'failed to load at boot' if failure['at_boot'] else 'failed'
+            return {'status': status, 'reason': failure['reason']}
+        return {'status': 'not configured'}
+
+    if not is_systemd_service_active('vpp.service'):
+        reason = failure.get('reason')
+        if reason and failure.get('at_boot'):
+            reason = f'failed at boot: {reason}'
+        return {'status': 'not running', 'reason': reason}
+    try:
+        vpp = VPPControl()
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        return {'status': 'unknown', 'reason': f'cannot connect to the VPP API: {e}'}
+
+    mismatches = run_checks(config.config, vpp)
+    # Left out of the running configuration, so the checks above miss them
+    failed_at_boot = vpp_status.failed_at_boot()
+    if failed_at_boot:
+        return {
+            'status': 'failed to load at boot',
+            'reason': '\n'.join(failed_at_boot),
+            'problems': _problems(mismatches),
+        }
+    # Applied, but the state differs from it
+    status = 'mismatch' if mismatches else 'ok'
+    return {'status': status, 'problems': _problems(mismatches)}
+
+
+def _show_status_formatted(data: dict) -> str:
+    out = f"VPP status: {data['status']}"
+    reason = data.get('reason')
+    if reason and '\n' in reason:
+        # One per line, e.g. each interface that failed to load at boot
+        out += ':\n' + '\n'.join(f'  {line}' for line in reason.splitlines())
+    elif reason:
+        out += f': {reason}'
+    if data.get('problems'):
+        table = [
+            [p['kind'], p['name'], p['problem'], p['expected'], p['actual']]
+            for p in data['problems']
+        ]
+        headers = ['Kind', 'Name', 'Problem', 'Expected', 'Actual']
+        out += '\n\n' + tabulate(table, headers=headers, tablefmt='simple')
+    return out
+
+
+def show_status(raw: bool):
+    data = _get_status_raw()
+    return data if raw else _show_status_formatted(data)
 
 
 if __name__ == '__main__':

@@ -44,6 +44,7 @@ def _transform_members(members):
 
 class VPPXconnectInterface(VPPInterface):
     def __init__(self, ifname, config=None):
+        self.ifname = ifname
         self.vpp_ifname = ifname
         self.vlan_members = (config or {}).get('vlan_members', [])
 
