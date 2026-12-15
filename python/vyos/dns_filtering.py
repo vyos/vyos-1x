@@ -293,9 +293,13 @@ def parse_rpz(stream, max_size=32 * 1024 * 1024):
             raise FilteringError('RPZ master-file records must contain ASCII data')
         if not line.strip():
             continue
-        parens += line.count('(') - line.count(')')
-        if parens < 0:
-            raise FilteringError('RPZ has unbalanced parentheses')
+        for char in line:
+            if char == '(':
+                parens += 1
+            elif char == ')':
+                parens -= 1
+                if parens < 0:
+                    raise FilteringError('RPZ has unbalanced parentheses')
         logical = (logical + ' ' + line.strip()) if logical else line
         logical = logical.replace('(', ' ').replace(')', ' ')
         if len(logical) > MAX_RECORD_LENGTH:

@@ -175,6 +175,7 @@ ads.example.feed.example. 60 IN CNAME .
             SAMPLE_RPZ.replace(b'NS localhost.', b'NS <markup>'),
             SAMPLE_RPZ.replace(b'CNAME .', b'IN IN CNAME .'),
             SAMPLE_RPZ.replace(b'CNAME .', b'CNAME\r .'),
+            SAMPLE_RPZ + b'stray.example CNAME . )(\n',
         )
         for data in invalid:
             with self.subTest(data=data[:60]), self.assertRaises(dns_filtering.FilteringError):
@@ -243,20 +244,25 @@ ads.example.feed.example. 60 IN CNAME .
     def test_failed_reload_restores_previous_local_policy_file(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            runtime = root / 'runtime'
-            manifest = dns_filtering._load_manifest(root / 'store' / 'manifest.json')
-            old_config = {'block_domain': ['old.example']}
-            old_zones = dns_filtering._managed_zones(old_config, manifest, runtime)
-            old_file = Path(old_zones[0][1])
-            old_content = old_file.read_bytes()
-            apex = old_content.splitlines()[1].split()[1]
-            with patch.object(dns_filtering, 'socket_output',
-                              side_effect=[dns_filtering.FilteringError('failed'), b'']):
-                with self.assertRaisesRegex(dns_filtering.FilteringError, 'failed'):
+            store, runtime = root / 'store', root / 'runtime'
+            include = runtime / 'recursor.conf.lua'
+            dns_filtering.prepare(dns_filtering.normalize_filtering(
+                {'block_domain': ['old.example']}), store, runtime)
+            previous = include.read_bytes()
+            refused = dns_filtering.FilteringError('activation refused')
+            with (patch.object(dns_filtering, '_process_epoch', return_value='epoch'),
+                  patch.object(dns_filtering, 'socket_output',
+                               side_effect=[refused, b'', b'']) as control):
+                with self.assertRaises(dns_filtering.FilteringError) as raised:
                     dns_filtering.reconcile(
-                        {'block_domain': ['new.example']}, root / 'store', runtime,
-                        dump=lambda _policy: b'old.example.' + apex + b' 60 IN CNAME .\n')
-            self.assertEqual(old_file.read_bytes(), old_content)
+                        dns_filtering.normalize_filtering({'block_domain': ['new.example']}),
+                        store, runtime, self._local_dump(runtime, b'old.example'),
+                        configure=True)
+            self.assertIs(raised.exception, refused)
+            self.assertEqual(include.read_bytes(), previous)
+            commands = [arg for call in control.call_args_list for arg in call.args[0]
+                        if arg in ('reload-lua-config', 'wipe-cache')]
+            self.assertEqual(commands, ['reload-lua-config', 'reload-lua-config', 'wipe-cache'])
 
     def test_failed_configuration_keeps_previous_desired_state(self):
         with tempfile.TemporaryDirectory() as temporary:
