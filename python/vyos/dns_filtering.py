@@ -1261,6 +1261,25 @@ def _restore_file(path, data, mode=0o600):
         _atomic_write(path, data, mode)
 
 
+def _publish_offline(include, candidate, previous, state):
+    _write_include(include, candidate, previous)
+    restore = [(include, previous, 0o644)]
+    try:
+        for path, old, save in state:
+            restore.append((path, old, 0o600))
+            save()
+    except (FilteringError, OSError):
+        failures = []
+        for path, data, mode in restore:
+            try:
+                _restore_file(path, data, mode)
+            except (FilteringError, OSError) as error:
+                failures.append(f'{path.name}: {_safe_error_text(error)}')
+        if failures:
+            raise FilteringError('Offline DNS filtering rollback failed: ' + '; '.join(failures))
+        raise
+
+
 def _recover_manifest(path):
     try:
         return _load_manifest(path)
@@ -1347,13 +1366,21 @@ def reconcile(config, store=STORE_DIR, runtime=RUNTIME_DIR, dump=_zone_dump,
             if _available_memory() < required:
                 raise FilteringError('Not enough memory headroom to reload DNS filtering policy')
         if not reload_config and not verify_loaded:
-            _write_include(lua_include, candidate_bytes, actual_bytes)
+            state = ()
             if configure:
-                _save_desired(desired_path, config)
-                _write_json(manifest_path, manifest)
-                _prune_store(store, manifest)
-                publication.unlink(missing_ok=True)
-                _prune_zones(runtime, {Path(zone[1]).name for zone in zones})
+                state = (
+                    (manifest_path, old_manifest, lambda: _write_json(manifest_path, manifest)),
+                    (desired_path, old_desired, lambda: _save_desired(desired_path, config)),
+                )
+            _publish_offline(lua_include, candidate_bytes, actual_bytes, state)
+            if configure:
+                try:
+                    publication.unlink(missing_ok=True)
+                    _prune_store(store, manifest)
+                    _prune_zones(runtime, {Path(zone[1]).name for zone in zones})
+                except (OSError, FilteringError) as error:
+                    logging.warning('DNS filtering: publication cleanup failed: %s',
+                                    _safe_error_text(error))
             return zones
         possible = _policy_names(actual) | _policy_names(candidate) | _policy_names(previous)
         if interrupted:

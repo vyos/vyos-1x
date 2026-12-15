@@ -250,9 +250,19 @@ ads.example.feed.example. 60 IN CNAME .
                 {'block_domain': ['old.example']}), store, runtime)
             previous = include.read_bytes()
             refused = dns_filtering.FilteringError('activation refused')
+            seen = []
+
+            def control_output(args, timeout):
+                if args[-1] == 'reload-lua-config':
+                    seen.append(include.read_bytes())
+                    if len(seen) == 1:
+                        raise refused
+                return b''
+
             with (patch.object(dns_filtering, '_process_epoch', return_value='epoch'),
+                  patch.object(dns_filtering, '_available_memory', return_value=64 << 20),
                   patch.object(dns_filtering, 'socket_output',
-                               side_effect=[refused, b'', b'']) as control):
+                               side_effect=control_output) as control):
                 with self.assertRaises(dns_filtering.FilteringError) as raised:
                     dns_filtering.reconcile(
                         dns_filtering.normalize_filtering({'block_domain': ['new.example']}),
@@ -260,6 +270,10 @@ ads.example.feed.example. 60 IN CNAME .
                         configure=True)
             self.assertIs(raised.exception, refused)
             self.assertEqual(include.read_bytes(), previous)
+            self.assertEqual(len(seen), 2)
+            candidate_zone = Path(dns_filtering._lua_zones(seen[0].decode())[0][1])
+            self.assertIn(b'new.example', candidate_zone.read_bytes())
+            self.assertEqual(seen[1], previous)
             commands = [arg for call in control.call_args_list for arg in call.args[0]
                         if arg in ('reload-lua-config', 'wipe-cache')]
             self.assertEqual(commands, ['reload-lua-config', 'reload-lua-config', 'wipe-cache'])
@@ -290,7 +304,8 @@ ads.example.feed.example. 60 IN CNAME .
             previous = include.read_bytes()
             candidate = dns_filtering.normalize_filtering({'block_domain': ['new.example']})
             for reload_config in (True, False):
-                with (patch.object(dns_filtering, '_atomic_write',
+                with (patch.object(dns_filtering, '_available_memory', return_value=64 << 20),
+                      patch.object(dns_filtering, '_atomic_write',
                                    side_effect=self._fail_include_write(include)),
                       patch.object(dns_filtering, 'socket_output') as control):
                     with self.assertRaisesRegex(OSError, 'directory sync'):
@@ -309,13 +324,44 @@ ads.example.feed.example. 60 IN CNAME .
                 {'block_domain': ['old.example']}), store, runtime)
             previous = include.read_text()
             candidate = dns_filtering.normalize_filtering({'block_domain': ['new.example']})
-            with (patch.object(dns_filtering, '_atomic_write',
+            with (patch.object(dns_filtering, '_available_memory', return_value=64 << 20),
+                  patch.object(dns_filtering, '_atomic_write',
                                side_effect=self._fail_include_write(include, True)),
                   patch.object(dns_filtering, 'socket_output') as control):
                 with self.assertRaises(dns_filtering.IncludeRestoreError):
                     dns_filtering.reconcile(candidate, store, runtime, configure=True)
             control.assert_not_called()
             self.assertEqual(dns_filtering._publication_state(runtime)['previous'], previous)
+
+    def test_offline_withdrawal_restores_publication_on_state_write_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store, runtime = root / 'store', root / 'runtime'
+            previous = dns_filtering.normalize_filtering({'block_domain': ['old.example']})
+            candidate = dns_filtering.normalize_filtering({})
+            dns_filtering.prepare(previous, store, runtime)
+            store.mkdir()
+            manifest = store / 'manifest.json'
+            manifest.write_text(json.dumps(dns_filtering._empty_manifest(), indent=2))
+            paths = [runtime / 'recursor.conf.lua', runtime / 'desired.json', manifest]
+            old = [path.read_bytes() for path in paths]
+            save_desired = dns_filtering._save_desired
+            write_json = dns_filtering._write_json
+
+            def fail_manifest(path, data):
+                write_json(path, data)
+                raise OSError('manifest write failed')
+
+            def fail_desired(path, config):
+                save_desired(path, config)
+                raise OSError('desired state write failed')
+
+            for name, fail in (('_write_json', fail_manifest), ('_save_desired', fail_desired)):
+                with self.subTest(operation=name), patch.object(dns_filtering, name, fail):
+                    with self.assertRaisesRegex(OSError, 'write failed'):
+                        dns_filtering.reconcile(candidate, store, runtime, configure=True,
+                                                reload_config=False)
+                    self.assertEqual([path.read_bytes() for path in paths], old)
 
     def test_worker_reload_yields_to_a_configuration_apply(self):
         barrier = {'pid': os.getpid() + 1, 'start_time': '0', 'boot_id': 'boot'}
