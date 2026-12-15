@@ -99,6 +99,10 @@ class CorruptManifestError(FilteringError):
     """The durable cache metadata cannot be used."""
 
 
+class IncludeRestoreError(FilteringError):
+    """The policy include may hold an unverified candidate."""
+
+
 class FeedHTTPError(FilteringError):
     def __init__(self, status, retry_after=None):
         self.status = status
@@ -728,6 +732,20 @@ def _atomic_write(path, data, mode=0o600):
                 pass
 
 
+def _write_include(path, data, previous):
+    """Write a policy include, restoring the previous one if the write fails late."""
+    try:
+        _atomic_write(path, data, 0o644)
+    except (FilteringError, OSError) as error:
+        try:
+            _restore_file(path, previous, 0o644)
+        except (FilteringError, OSError) as restore_error:
+            raise IncludeRestoreError(
+                'DNS filtering policy include could not be restored: '
+                f'{_safe_error_text(restore_error)}') from error
+        raise
+
+
 def _write_json(path, data):
     _atomic_write(path, (json.dumps(data, sort_keys=True, separators=(',', ':')) + '\n').encode())
 
@@ -1189,6 +1207,12 @@ def _verify_removed(previous, current, dump=_zone_dump):
 def _reload_and_verify(zones, removed, dump, flush_cache=False,
                        reload_config=True):
     with recursor_reload_lock():
+        # A configuration apply may have started after the caller released the
+        # publication lock; it owns the resolver until it finishes.
+        with publication_lock():
+            barrier = _read_apply_barrier()
+        if barrier and barrier['pid'] != os.getpid():
+            raise ConfigurationChangedError('DNS configuration apply is in progress')
         deadline = time.monotonic() + ACTIVATION_TIMEOUT
         epoch = _process_epoch()
         if epoch is None:
@@ -1285,8 +1309,12 @@ def _activation_memory_required(previous, zones, initial_load=False):
 
 def reconcile(config, store=STORE_DIR, runtime=RUNTIME_DIR, dump=_zone_dump,
               reload_config=True, verify_loaded=False, activate_pending=False,
-              configure=False, generation=None):
-    """Publish and verify one complete managed policy set; restore on failure."""
+              configure=False, generation=None, deferred=frozenset()):
+    """Publish and verify one complete managed policy set; restore on failure.
+
+    Policies named in deferred were left out of the include for lack of memory;
+    the published set is then incomplete and the worker retries it later.
+    """
     runtime = Path(runtime)
     desired_path = runtime / 'desired.json'
     manifest_path = Path(store) / 'manifest.json'
@@ -1303,10 +1331,13 @@ def reconcile(config, store=STORE_DIR, runtime=RUNTIME_DIR, dump=_zone_dump,
             raise FilteringError('DNS filtering desired configuration is missing')
         manifest, old_manifest, replace_manifest = _publication_manifest(manifest_path)
         _prune_ineligible(manifest, config, generation)
-        actual = (_optional_file(lua_include) or _EMPTY_LUA).decode('ascii')
+        actual_bytes = _optional_file(lua_include)
+        actual = (actual_bytes or _EMPTY_LUA).decode('ascii')
         interrupted = _publication_state(runtime)
         previous = interrupted['previous'] if interrupted else actual
         zones = _managed_zones(config, manifest, runtime, store, activate_pending, publish=False)
+        if deferred:
+            zones = [zone for zone in zones if zone[0] not in deferred]
         candidate = render_lua(zones)
         candidate_bytes = candidate.encode('ascii')
         reload_required = (reload_config and not verify_loaded
@@ -1316,7 +1347,7 @@ def reconcile(config, store=STORE_DIR, runtime=RUNTIME_DIR, dump=_zone_dump,
             if _available_memory() < required:
                 raise FilteringError('Not enough memory headroom to reload DNS filtering policy')
         if not reload_config and not verify_loaded:
-            _atomic_write(lua_include, candidate_bytes, 0o644)
+            _write_include(lua_include, candidate_bytes, actual_bytes)
             if configure:
                 _save_desired(desired_path, config)
                 _write_json(manifest_path, manifest)
@@ -1333,7 +1364,10 @@ def reconcile(config, store=STORE_DIR, runtime=RUNTIME_DIR, dump=_zone_dump,
         _write_json(publication, {'previous': previous, 'policies': sorted(possible),
                                   'token': token})
         try:
-            _atomic_write(lua_include, candidate_bytes, 0o644)
+            _write_include(lua_include, candidate_bytes, actual_bytes)
+        except IncludeRestoreError:
+            # Keep the journal so recovery reloads the previous policy set.
+            raise
         except (FilteringError, OSError):
             if not interrupted:
                 publication.unlink(missing_ok=True)
@@ -1374,7 +1408,11 @@ def reconcile(config, store=STORE_DIR, runtime=RUNTIME_DIR, dump=_zone_dump,
                     entry['process_epoch'] = epoch
                 else:
                     entry.pop('process_epoch', None)
-            manifest['process_epoch'] = epoch
+            if deferred:
+                # Leave the resolver marked unverified so the worker loads the rest.
+                manifest.pop('process_epoch', None)
+            else:
+                manifest['process_epoch'] = epoch
             attempted_manifest = True
             _write_json(manifest_path, manifest)
             if configure:
@@ -1402,6 +1440,9 @@ def reconcile(config, store=STORE_DIR, runtime=RUNTIME_DIR, dump=_zone_dump,
         return zones
     try:
         _reload_and_verify(_lua_zones(previous), possible, dump, flush_cache=True)
+    except ConfigurationChangedError:
+        # The journal stays; the configuration apply restores from it.
+        raise
     except (FilteringError, OSError, ValueError) as restore_error:
         raise _restore_failed(restore_error) from restore_error
     with publication_lock():
@@ -1506,7 +1547,10 @@ def ensure_include(runtime=RUNTIME_DIR):
 
 @contextmanager
 def boot_policy(config, store=STORE_DIR, runtime=RUNTIME_DIR):
-    """Offer compatible offline policies before starting a stopped resolver."""
+    """Offer compatible offline policies before starting a stopped resolver.
+
+    Yields the names of policies left out because memory headroom is too low.
+    """
     include = Path(runtime) / 'recursor.conf.lua'
     with publication_lock():
         previous = _optional_file(include)
@@ -1517,14 +1561,17 @@ def boot_policy(config, store=STORE_DIR, runtime=RUNTIME_DIR):
             manifest = _empty_manifest()
         zones = _managed_zones(config, manifest, runtime, store, publish=False)
         required = _activation_memory_required('', zones, initial_load=True)
+        deferred = frozenset()
         if _available_memory() < required:
-            zones = [zone for zone in zones if zone[0] in ('vyos-allow', 'vyos-block')]
+            deferred = frozenset(zone[0] for zone in zones
+                                 if zone[0] not in ('vyos-allow', 'vyos-block'))
+            zones = [zone for zone in zones if zone[0] not in deferred]
             logging.warning('DNS filtering: feed policies deferred at boot due to memory headroom')
         lua = render_lua(zones)
-        _atomic_write(include, lua.encode('ascii'), 0o644)
+        _write_include(include, lua.encode('ascii'), previous)
     started = False
     try:
-        yield
+        yield deferred
         started = True
     finally:
         if not started:
