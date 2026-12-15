@@ -405,6 +405,38 @@ ads.example.feed.example. 60 IN CNAME .
             self.assertEqual(include.read_bytes(), before)
             self.assertEqual(dns_filtering._read_desired(runtime / 'desired.json'), previous)
 
+    def test_failed_startup_withdrawal_before_journal_restores_previous_policy(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store, runtime = root / 'store', root / 'runtime'
+            previous = dns_filtering.normalize_filtering({'block_domain': ['old.example']})
+            candidate = dns_filtering.normalize_filtering({})
+            dns_filtering.prepare(previous, store, runtime)
+            include = runtime / 'recursor.conf.lua'
+            before = include.read_bytes()
+            with dns_filtering.boot_policy(candidate, store, runtime):
+                pass
+            write_json = dns_filtering._write_json
+
+            def write(path, data):
+                if path == runtime / 'publication.json':
+                    raise OSError('journal write failed')
+                return write_json(path, data)
+
+            with patch.object(dns_filtering, '_write_json', side_effect=write):
+                with self.assertRaisesRegex(OSError, 'journal write failed'):
+                    dns_filtering.reconcile(candidate, store, runtime, configure=True,
+                                            verify_loaded=True)
+            self.assertEqual(dns_filtering._lua_zones(include.read_text()), [])
+
+            with patch.object(dns_filtering, '_reload_and_verify', return_value='epoch') as verify:
+                self.assertTrue(dns_filtering.restore_journaled_policy(runtime))
+            self.assertEqual(include.read_bytes(), before)
+            self.assertEqual(verify.call_args.args[0], dns_filtering._lua_zones(before.decode()))
+            self.assertIn('vyos-block', verify.call_args.args[1])
+            self.assertTrue(verify.call_args.kwargs['flush_cache'])
+            self.assertEqual(dns_filtering._read_desired(runtime / 'desired.json'), previous)
+
     def test_feeds_deferred_at_boot_are_left_for_the_worker(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

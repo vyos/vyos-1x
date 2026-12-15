@@ -398,7 +398,21 @@ def _apply(dns):
             else:
                 _systemctl('reload-or-restart', systemd_service, timeout=120)
         if manage_filtering:
-            _apply_filtering(filtering, verify_loaded=starting or filtering == previous)
+            try:
+                _apply_filtering(filtering, verify_loaded=starting or filtering == previous)
+            except ConfigError as error:
+                if starting:
+                    _restore_startup_policy(error)
+                raise
+
+
+def _restore_startup_policy(error):
+    # Recursor started with the staged include; put the journaled policy back.
+    try:
+        dns_filtering.restore_journaled_policy()
+    except (OSError, ValueError, dns_filtering.FilteringError) as restore_error:
+        raise ConfigError(f'{error}; previous DNS filtering policy could not be '
+                          f'restored: {restore_error}') from restore_error
 
 
 def _apply_resolver(dns):

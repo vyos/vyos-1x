@@ -1631,6 +1631,21 @@ def boot_policy(config, store=STORE_DIR, runtime=RUNTIME_DIR):
                     publication.unlink()
 
 
+def restore_journaled_policy(runtime=RUNTIME_DIR, dump=_zone_dump):
+    """Reload the journaled baseline after a failed apply left a staged include live."""
+    runtime = Path(runtime)
+    with publication_lock():
+        journal = _publication_state(runtime)
+        if journal is None:
+            return False
+        previous = journal['previous']
+        _atomic_write(runtime / 'recursor.conf.lua', previous.encode('ascii'), 0o644)
+        possible = set(journal['policies']) | _policy_names(previous)
+    # The journal stays until a later publication verifies the desired policy.
+    _reload_and_verify(_lua_zones(previous), possible, dump, flush_cache=True)
+    return True
+
+
 def defer_boot_verification(config, runtime=RUNTIME_DIR):
     """Preserve boot configuration for retry without claiming policies loaded."""
     runtime = Path(runtime)
