@@ -42,6 +42,7 @@ from vyos.utils.network import get_vrf_tableid
 from vyos.utils.network import interface_exists
 from vyos.utils.network import is_intf_addr_assigned
 from vyos.utils.network import is_ipv6_link_local
+from vyos.utils.network import mac2eui64
 from vyos.utils.network import get_nft_vrf_zone_mapping
 from vyos.xml_ref import cli_defined
 from vyos.xml_ref import default_value
@@ -174,6 +175,7 @@ class BasicInterfaceTest:
         _test_vlan = False
         _test_qinq = False
         _test_ipv6 = False
+        _test_ipv6_link_local_link_down_up = False
         _test_ipv6_pd = False
         _test_ipv6_dhcpc6 = False
         _test_mirror = False
@@ -816,6 +818,59 @@ class BasicInterfaceTest:
 
             for interface in self._interfaces:
                 self.assertNotIn(AF_INET6, ifaddresses(interface))
+
+        def test_ipv6_link_local_address_link_down_up(self):
+            # T9807: the kernel removes the link-local address on admin down
+            # and never re-creates it (addr_gen_mode none), vyos-netlinkd
+            # must restore it on admin up.
+            if not self._test_ipv6_link_local_link_down_up:
+                self.skipTest(MSG_TESTCASE_UNSUPPORTED)
+
+            ifnames = []
+            for interface in self._interfaces:
+                base = self._base_path + [interface]
+                self.cli_set(base)
+                for option in self._options.get(interface, []):
+                    self.cli_set(base + option.split())
+                ifnames.append(interface)
+                if self._test_qinq:
+                    # ethX.N without vif-c is a vif-s, not a vif
+                    self.cli_set(base + ['vif-s', '40'])
+                    ifnames.append(f'{interface}.40')
+
+            self.cli_commit()
+
+            def link_local(ifname):
+                return mac2eui64(Interface(ifname).get_mac(), 'fe80::/64') + '/64'
+
+            def down_up(ifname):
+                rc_cmd(f'sudo ip link set dev {ifname} down')
+                self.assertFalse(is_intf_addr_assigned(ifname, link_local(ifname)))
+                rc_cmd(f'sudo ip link set dev {ifname} up')
+
+            for ifname in ifnames:
+                self.assertTrue(is_intf_addr_assigned(ifname, link_local(ifname)))
+
+            # Children first: a parent down/up also takes its VLANs down/up
+            for ifname in reversed(ifnames):
+                down_up(ifname)
+
+            for ifname in ifnames:
+                self.assertTrue(self.wait_for_result(
+                    lambda i=ifname: is_intf_addr_assigned(i, link_local(i)), True)[0],
+                    f'IPv6 link-local address of {ifname} not restored after link down/up')
+
+            # no-default-link-local must still be honoured
+            for interface in self._interfaces:
+                self.cli_set(self._base_path + [interface, 'ipv6', 'address',
+                                                'no-default-link-local'])
+            self.cli_commit()
+
+            for interface in self._interfaces:
+                down_up(interface)
+            sleep(2)
+            for interface in self._interfaces:
+                self.assertFalse(is_intf_addr_assigned(interface, link_local(interface)))
 
         def test_interface_mtu(self):
             if not self._test_mtu:

@@ -32,6 +32,7 @@ class BondingInterfaceTest(BasicInterfaceTest.TestCase):
     def setUpClass(cls):
         cls._base_path = ['interfaces', 'bonding']
         cls._test_dhcp_vlan_qinq_link_down_up = True
+        cls._test_ipv6_link_local_link_down_up = True
         cls._members = []
 
         # we need to filter out VLAN interfaces identified by a dot (.)

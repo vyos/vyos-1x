@@ -15,6 +15,7 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import importlib.util
+import json
 import os
 import re
 import sys
@@ -29,12 +30,15 @@ from pyroute2 import NetlinkError # pylint: disable = no-name-in-module
 from pyroute2.netlink.rtnl import RTMGRP_LINK
 from pyroute2.netlink.rtnl import RTMGRP_IPV4_IFADDR
 from pyroute2.netlink.rtnl import RTMGRP_IPV6_IFADDR
+from pyroute2.netlink.rtnl.ifinfmsg import IFF_UP
 from time import monotonic
 from time import sleep
 from typing import Optional
 
 from vyos.configquery import op_mode_config_dict
+from vyos.ifconfig import Interface
 from vyos.ifconfig import Section
+from vyos.ifconfig.interface import link_local_prefix
 from vyos.utils.boot import boot_configuration_complete
 from vyos.utils.commit import commit_in_progress2
 from vyos.utils.file import read_file
@@ -42,6 +46,7 @@ from vyos.utils.dict import dict_search
 from vyos.utils.network import is_wwan_connected
 from vyos.utils.process import cmdl
 from vyos.utils.process import is_systemd_service_active
+from vyos.utils.process import rc_cmd
 from vyos.utils.process import stop_systemd_unit
 from vyos.utils.wwan import connect_options
 from vyos.utils.wwan import is_admin_disconnected
@@ -68,6 +73,10 @@ _dynamic_qos_interfaces: set[str] = set()
 # UP-to-UP re-notifications (e.g. post-migration gratuitous-ARP events), and
 # to detect edges missed while netlink events were drained during a commit.
 _iface_prev_operstate: dict[str, str] = {}
+
+# Per-interface previous administrative state (IFF_UP), used to restore the
+# IPv6 link-local address after the interface was set down and up again.
+_iface_prev_admin_up: dict[str, bool] = {}
 
 # True while the main loop is draining netlink events because a config
 # commit holds the lock. When it clears we reconcile DHCP clients against
@@ -170,6 +179,86 @@ def sigterm_handler(signo, frame):
     sig = signal.Signals(signo)
     syslog.syslog(syslog.LOG_INFO, f'Received signal {sig.name} - shutting down...')
 
+def _get_interface_config(ifname: str) -> Optional[dict]:
+    """Return the CLI configuration of an interface, or None if unconfigured."""
+    # No key mangling: the path holds CLI node names (vif-s, vif-c)
+    config_dict = op_mode_config_dict(['interfaces'], get_first_key=True)
+    interface_path = Section.get_config_path(ifname, delimiter='.')
+    if not interface_path:
+        return None
+    iface_config = dict_search(interface_path, config_dict)
+    # ethX.N is either a vif or a vif-s without vif-c
+    if iface_config is None and ifname.count('.') == 1:
+        iface_config = dict_search(interface_path.replace('.vif.', '.vif-s.'),
+                                   config_dict)
+    return iface_config
+
+def _handle_link_local(admin_up: bool, ifname: str) -> None:
+    """Re-add the EUI-64 link-local address on admin up (T9807).
+
+    The kernel removes link-local addresses on admin down, regardless of
+    keep_addr_on_down. With addr_gen_mode none it never re-creates them, and
+    conf_mode only adds them on commit.
+    """
+    prev = _iface_prev_admin_up.get(ifname)
+    _iface_prev_admin_up[ifname] = admin_up
+
+    if not admin_up or prev:
+        return None
+
+    _restore_link_local(ifname)
+
+def _restore_link_local(ifname: str) -> None:
+    """Add the EUI-64 link-local address unless the config opts out."""
+    try:
+        if not Section.klass(ifname)._ipv6_default_link_local:
+            return None
+    except ValueError:
+        return None
+
+    iface_config = _get_interface_config(ifname)
+    if iface_config is None:
+        return None
+    if dict_search('ipv6.address.no-default-link-local', iface_config) is not None:
+        return None
+    # conf_mode flushes all addresses of a bridge or bond member
+    if any(os.path.exists(f'/sys/class/net/{ifname}/{x}')
+           for x in ('brport', 'bonding_slave')):
+        return None
+
+    try:
+        if Interface(ifname, create=False).add_ipv6_eui64_address(link_local_prefix):
+            syslog.syslog(syslog.LOG_INFO,
+                          f'Restored IPv6 link-local address on {ifname}')
+    except Exception as e:
+        syslog.syslog(syslog.LOG_ERR,
+                      f'Failed to restore IPv6 link-local address on {ifname}: {e}')
+    return None
+
+def _reconcile_link_local() -> None:
+    """After a commit drain window, sync link-local addresses to live admin
+    state (T9807).
+
+    An admin down/up whose events were discarded leaves the tracker stale and
+    the link-local address missing. Must run before the DHCP reconcile, as a
+    restarted dhcp6c needs the link-local address.
+    """
+    rc, out = rc_cmd(['ip', '-json', '-6', 'address', 'show', 'scope', 'link'])
+    if rc != 0:
+        syslog.syslog(syslog.LOG_ERR, f'Failed to list link-local addresses: {out}')
+        return None
+    have_link_local = {x['ifname'] for x in json.loads(out) if x.get('addr_info')}
+
+    for ifname in os.listdir('/sys/class/net'):
+        if not match_iface(ifname):
+            continue
+        flags = read_file(f'/sys/class/net/{ifname}/flags', defaultonfailure='0x0')
+        admin_up = bool(int(flags, 16) & IFF_UP)
+        _iface_prev_admin_up[ifname] = admin_up
+        if admin_up and ifname not in have_link_local:
+            _restore_link_local(ifname)
+    return None
+
 def _handle_dhcp_events(operstate: Optional[str], ifname: str) -> None:
     systemdV4_service = f'dhclient@{ifname}.service'
     systemdV6_service = f'dhcp6c@{ifname}.service'
@@ -197,12 +286,9 @@ def _handle_dhcp_events(operstate: Optional[str], ifname: str) -> None:
 
     elif operstate == 'UP':
         v6_restart = False
-        interface_path = Section.get_config_path(ifname, delimiter='.')
+        iface_config = _get_interface_config(ifname) or {}
 
-        # No key mangling: interface_path holds CLI node names (vif-s, vif-c)
-        config_dict = op_mode_config_dict(['interfaces'], get_first_key=True)
-
-        if tmp := dict_search(f'{interface_path}.address', config_dict):
+        if tmp := dict_search('address', iface_config):
             # Always (re-)start the DHCP(v6) client service. If the DHCP(v6) client
             # is already running - which could happen if the interface is re-
             # configured in operational down state, it will have an exponential backoff
@@ -216,7 +302,7 @@ def _handle_dhcp_events(operstate: Optional[str], ifname: str) -> None:
             if 'dhcpv6' in tmp:
                 v6_restart = True
 
-        if dict_search(f'{interface_path}.dhcpv6-options.pd', config_dict):
+        if dict_search('dhcpv6-options.pd', iface_config):
             v6_restart = True
 
         if v6_restart:
@@ -551,6 +637,7 @@ def main():
                 _in_commit_skip = False
                 syslog.syslog(syslog.LOG_INFO,
                               'Config commit finished, reconciling DHCP client state with operstate')
+                _reconcile_link_local()
                 _reconcile_dhcp_operstate()
 
             # Re-dial WWAN sessions that were lost. Placed after the commit
@@ -604,6 +691,8 @@ def main():
                                       f'RTM_NEWLINK -> {ifname}, state={operstate}, mac={mac}')
 
                         _handle_dynamic_qos_events(event, ifname, operstate)
+                        # Before DHCP, dhcp6c needs the link-local address
+                        _handle_link_local(bool(message['flags'] & IFF_UP), ifname)
                         _handle_dhcp_events(operstate, ifname)
 
                     # Address added to an interface. For dynamic interfaces, this
@@ -621,6 +710,7 @@ def main():
                         ifname = attrs.get('IFLA_IFNAME', None)
                         if ifname:
                             _iface_prev_operstate.pop(ifname, None)
+                            _iface_prev_admin_up.pop(ifname, None)
                             _handle_dynamic_qos_events(event, ifname)
                     case _:
                         pass
