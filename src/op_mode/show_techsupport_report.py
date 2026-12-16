@@ -398,6 +398,8 @@ REPORTS: dict[str, tuple[BaseSpec]] = {
         CommandSpec('IPv6 neighbor table', op('show ipv6 neighbors')),
         CommandSpec('System storage overview', op('show system storage')),
         CommandSpec('Installed images details', op('show system image details')),
+        CommandSpec('Secure Boot state', op('show secure-boot')),
+        CommandSpec('Secure Boot signatures', op('show secure-boot detail')),
         CommandSpec(
             'User startup script (preconfig)',
             'cat /config/scripts/vyos-preconfig-bootup.script',
