@@ -123,6 +123,8 @@ if in_session:
 
 if path[0] == 'vpp':
     Path(vpp_failure_handler_marker).touch()
+    # Lets commit_revision() recognise the commits made by this script
+    session_env['IN_VPP_FAILURE_HANDLER'] = 't'
 
 session.delete(path)
 session.commit()

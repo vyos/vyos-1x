@@ -39,6 +39,7 @@ from vyos.utils.file import read_file
 from vyos.utils.kernel import check_kmod
 from vyos.utils.kernel import unload_kmod
 from vyos.utils.kernel import list_loaded_modules
+from vyos.utils.network import interface_exists
 from vyos.utils.process import call
 from vyos.utils.process import cmdl
 from vyos.utils.process import is_systemd_service_active
@@ -371,8 +372,16 @@ def get_config(config=None):
         for iface in restore_ethernet:
             if iface in (tmp or []):
                 continue
-            if conf.exists(['interfaces', 'ethernet', iface]):
-                set_dependents('ethernet', conf, iface)
+            if not conf.exists(['interfaces', 'ethernet', iface]):
+                continue
+            # The NIC can leave the kernel after the failed commit. Its
+            # verify() would then fail this commit and leave VPP down
+            if not interface_exists(iface):
+                vpp_log.warning(
+                    f'{iface} does not exist, its configuration is not restored'
+                )
+                continue
+            set_dependents('ethernet', conf, iface)
 
     # Get interfaces that should be used in PPPoE for control-plane integration
     pppoe_ifaces = conf.get_config_dict(
