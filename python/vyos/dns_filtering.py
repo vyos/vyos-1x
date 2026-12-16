@@ -44,6 +44,7 @@ from uuid import uuid4
 MAX_LISTS = 8
 MAX_RULES_PER_LIST = 600_000
 MAX_TOTAL_DOWNLOAD_BYTES = 64 * 1024 * 1024
+MAX_TOTAL_DOWNLOAD_MIB = MAX_TOTAL_DOWNLOAD_BYTES // (1024 * 1024)
 MAX_ZONE_BYTES = 64 * 1024 * 1024
 MAX_DUMP_BYTES = 96 * 1024 * 1024
 MAX_HELPER_MEMORY = 176 * 1024 * 1024
@@ -62,16 +63,18 @@ RUNTIME_DIR = Path('/run/vyos/dns-filtering')
 LUA_INCLUDE = RUNTIME_DIR / 'recursor.conf.lua'
 LOCK_FILE = RUNTIME_DIR / 'publication.lock'
 RECURSOR_LOCK_FILE = RUNTIME_DIR / 'recursor.lock'
+APPLY_BARRIER_LOCK_FILE = RUNTIME_DIR / 'apply-barrier.lock'
 DESIRED_CONFIG = RUNTIME_DIR / 'desired.json'
 BARRIER_FILE = RUNTIME_DIR / 'apply-barrier.json'
 MANIFEST_VERSION = 1
+DESIRED_CONFIG_VERSION = 1
 MAX_STATE_BYTES = 256 * 1024
 MAX_DESIRED_BYTES = 2 * 1024 * 1024
 _EMPTY_LUA = b'-- Managed by VyOS DNS filtering; do not edit.\n'
 _SAFE_ID = re.compile(r'[a-z0-9][a-z0-9-]{0,31}\Z')
 _OBJECT = re.compile(r'[0-9a-f]{64}\.rpz\Z')
 _CONTROL = re.compile(r'[\x00-\x08\x0b-\x1f\x7f]')
-_DNS_LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z')
+_DNS_LABEL = re.compile(r'[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\Z')
 _URI_PATH = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@/%-]*\Z")
 _URI_QUERY = re.compile(r"[A-Za-z0-9._~!$&'()*+,;=:@/%?-]*\Z")
 _APEX_PREFIX = 'rpz-vyos-'
@@ -143,7 +146,7 @@ def _dns_module(name):
     return importlib.import_module(f'dns.{name}')
 
 
-def normalize_filtering(config):
+def normalize_filtering(config, enforce_aggregate_limit=True):
     if not isinstance(config, dict):
         raise FilteringError('DNS filtering configuration must be a mapping')
     lists = config.get('list', {})
@@ -160,7 +163,7 @@ def normalize_filtering(config):
         url = normalize_url(value.get('url'))
         try:
             interval = int(value.get('update_interval', value.get('update-interval', 8)))
-            max_size = int(value.get('max_size', value.get('max-size', 32)))
+            max_size = int(value.get('max_size', value.get('max-size', 8)))
         except (TypeError, ValueError) as error:
             raise FilteringError(f'Invalid refresh interval or max-size for {name}') from error
         if not 1 <= interval <= 168:
@@ -171,6 +174,12 @@ def normalize_filtering(config):
             'url': url, 'update_interval': interval, 'max_size': max_size,
             'disable': 'disable' in value and value['disable'] is not False,
         }
+    if (enforce_aggregate_limit
+            and sum(settings['max_size'] for settings in result['list'].values())
+            > MAX_TOTAL_DOWNLOAD_MIB):
+        raise FilteringError(
+            f'Configured DNS filtering list limits exceed the aggregate download limit '
+            f'of {MAX_TOTAL_DOWNLOAD_MIB} MiB')
     for key in ('allow_domain', 'block_domain'):
         values = config.get(key, config.get(key.replace('_', '-'), []))
         if values is None:
@@ -251,7 +260,7 @@ def _apex_record(record_type, fields, origin):
     dns_rdata = _dns_module('rdata')
     dns_rdataclass = _dns_module('rdataclass')
     count = 7 if record_type == 'SOA' else 1
-    if len(fields) != count or any(not re.fullmatch(r'[a-zA-Z0-9.-]+', field)
+    if len(fields) != count or any(not re.fullmatch(r'[a-zA-Z0-9_.-]+', field)
                                    for field in fields):
         raise FilteringError(f'RPZ contains an invalid apex {record_type} record')
     if record_type == 'SOA':
@@ -267,6 +276,19 @@ def _apex_record(record_type, fields, origin):
         raise FilteringError(f'RPZ contains an invalid apex {record_type} record') from error
 
 
+def _validate_cname_target(target, origin):
+    dns_exception = _dns_module('exception')
+    dns_name = _dns_module('name')
+    dns_rdata = _dns_module('rdata')
+    dns_rdataclass = _dns_module('rdataclass')
+    try:
+        apex = dns_name.from_text(f'{origin}.')
+        dns_rdata.from_text(dns_rdataclass.IN, 'CNAME', target, origin=apex,
+                            relativize=False)
+    except (getattr(dns_exception, 'DNSException'), ValueError) as error:
+        raise FilteringError('RPZ contains an invalid CNAME target') from error
+
+
 def parse_rpz(stream, max_size=32 * 1024 * 1024):
     """Parse the deliberately narrow DNS master-file RPZ subset in T9806."""
     origin = None
@@ -278,6 +300,7 @@ def parse_rpz(stream, max_size=32 * 1024 * 1024):
     size = 0
     logical = ''
     parens = 0
+    skipped_records = 0
     while raw := stream.readline(MAX_LINE_LENGTH + 1):
         lines += 1
         if lines > MAX_LINES:
@@ -372,10 +395,17 @@ def parse_rpz(stream, max_size=32 * 1024 * 1024):
             _apex_record(record_type, fields, origin)
             have_ns = True
         elif record_type == 'CNAME':
-            if len(fields) != 1 or fields[0] != '.':
-                raise FilteringError('Only RPZ CNAME . block actions are supported')
-            if owner_name == '@' or owner_name.rsplit('.', 1)[-1] in _RPZ_SUFFIXES:
+            if len(fields) != 1:
+                raise FilteringError('RPZ contains an invalid CNAME record')
+            if owner_name == '@':
                 raise FilteringError('RPZ meta policy triggers are not supported')
+            _validate_cname_target(fields[0], origin)
+            if fields[0] != '.':
+                skipped_records += 1
+                continue
+            if owner_name.rsplit('.', 1)[-1] in _RPZ_SUFFIXES:
+                skipped_records += 1
+                continue
             if len(owner_name) > _MAX_POLICY_NAME:
                 raise FilteringError('RPZ policy owner is too long')
             rules.add(owner_name)
@@ -388,7 +418,7 @@ def parse_rpz(stream, max_size=32 * 1024 * 1024):
     if origin is None or serial is None or not have_ns or not rules:
         raise FilteringError('RPZ requires an SOA, an apex NS, and at least one policy record')
     return {'origin': origin, 'serial': serial, 'rules': sorted(rules),
-            'rule_count': len(rules)}
+            'rule_count': len(rules), 'skipped_records': skipped_records}
 
 
 def parse_rpz_bytes(data, max_size=32 * 1024 * 1024):
@@ -836,6 +866,24 @@ def publication_lock(timeout=LOCK_TIMEOUT):
         os.close(fd)
 
 
+@contextmanager
+def _apply_barrier_lock(timeout=ACTIVATION_TIMEOUT + LOCK_TIMEOUT):
+    fd = _lock_file(APPLY_BARRIER_LOCK_FILE)
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as error:
+                if time.monotonic() >= deadline:
+                    raise FilteringError('Timed out waiting for a DNS configuration apply') from error
+                time.sleep(0.05)
+        yield
+    finally:
+        os.close(fd)
+
+
 def _process_start_time(pid):
     with open(f'/proc/{pid}/stat', encoding='ascii') as status:
         raw = status.read()
@@ -849,27 +897,39 @@ def _boot_id():
     return Path('/proc/sys/kernel/random/boot_id').read_text(encoding='ascii').strip()
 
 
-def _read_apply_barrier():
+def _parse_apply_barrier(raw):
     try:
-        raw = _optional_file(BARRIER_FILE)
-        if raw is None:
-            return None
         barrier = json.loads(raw)
         pid = barrier['pid']
         start_time = barrier['start_time']
         boot_id = barrier['boot_id']
-        if not isinstance(pid, int) or not isinstance(start_time, str) or not isinstance(boot_id, str):
+        token = barrier['token']
+        if (type(pid) is not int or not isinstance(start_time, str)
+                or not isinstance(boot_id, str) or not isinstance(token, str)):
             raise ValueError
     except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
         raise FilteringError('DNS filtering apply barrier is corrupt') from error
+    return barrier
+
+
+def _read_apply_barrier():
+    raw = _optional_file(BARRIER_FILE)
+    if raw is None:
+        return None
+    fd = _lock_file(APPLY_BARRIER_LOCK_FILE)
     try:
-        active = (boot_id == _boot_id() and _process_start_time(pid) == start_time)
-    except (OSError, ValueError):
-        active = False
-    if active:
-        return barrier
-    BARRIER_FILE.unlink(missing_ok=True)
-    return None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return _parse_apply_barrier(raw)
+        BARRIER_FILE.unlink(missing_ok=True)
+        return None
+    finally:
+        os.close(fd)
+
+
+def apply_in_progress():
+    return _read_apply_barrier() is not None
 
 
 @contextmanager
@@ -877,23 +937,24 @@ def apply_barrier():
     """Prevent worker publication while conf-mode and hostsd apply DNS changes."""
     pid = os.getpid()
     start_time = _process_start_time(pid)
-    # Drain a worker reload before publishing the barrier. Both reload admission
-    # and barrier entry take the resolver lock before the publication lock.
-    with recursor_reload_lock(timeout=ACTIVATION_TIMEOUT + LOCK_TIMEOUT):
-        with publication_lock():
-            current = _read_apply_barrier()
-            if current and current['pid'] != pid:
-                raise FilteringError('Another DNS configuration apply is in progress')
-            _write_json(BARRIER_FILE, {
-                'pid': pid, 'start_time': start_time, 'boot_id': _boot_id(),
-            })
-    try:
-        yield
-    finally:
-        with publication_lock():
-            current = _read_apply_barrier()
-            if current and current['pid'] == pid and current['start_time'] == start_time:
+    token = uuid4().hex
+    with _apply_barrier_lock():
+        # Drain a worker reload before publishing the barrier. Both reload
+        # admission and barrier entry take the resolver lock before publication.
+        with recursor_reload_lock(timeout=ACTIVATION_TIMEOUT + LOCK_TIMEOUT):
+            with publication_lock():
                 BARRIER_FILE.unlink(missing_ok=True)
+                _write_json(BARRIER_FILE, {
+                    'pid': pid, 'start_time': start_time, 'boot_id': _boot_id(),
+                    'token': token,
+                })
+        try:
+            yield
+        finally:
+            with publication_lock():
+                raw = _optional_file(BARRIER_FILE)
+                if raw is not None and _parse_apply_barrier(raw)['token'] == token:
+                    BARRIER_FILE.unlink(missing_ok=True)
 
 
 def _require_current(desired_path, expected_config, generation):
@@ -1331,6 +1392,18 @@ def _activation_memory_required(previous, zones, initial_load=False):
     return 32 * 1024 * 1024 + 256 * (resident_rules + candidate_rules)
 
 
+def check_reload_memory(runtime=RUNTIME_DIR):
+    with publication_lock():
+        raw = _optional_file(Path(runtime) / 'recursor.conf.lua', MAX_DESIRED_BYTES)
+        try:
+            current = (raw or _EMPTY_LUA).decode('ascii')
+        except UnicodeDecodeError as error:
+            raise FilteringError('DNS filtering policy include is not valid ASCII') from error
+        zones = _lua_zones(current)
+        if zones and _available_memory() < _activation_memory_required(current, zones):
+            raise FilteringError('Not enough memory headroom to reload DNS filtering policy')
+
+
 def reconcile(config, store=STORE_DIR, runtime=RUNTIME_DIR, dump=_zone_dump,
               reload_config=True, verify_loaded=False, activate_pending=False,
               configure=False, generation=None):
@@ -1559,10 +1632,15 @@ def update_list(name, config, store=STORE_DIR, fetch=fetch_url,
     rules = parsed.get('rules')
     if (not isinstance(rules, list) or not 0 < len(rules) <= MAX_RULES_PER_LIST
             or parsed.get('rule_count') != len(rules)
+            or type(parsed.get('skipped_records')) is not int
+            or parsed['skipped_records'] < 0
             or type(parsed.get('serial')) is not int or not 0 <= parsed['serial'] <= 0xffffffff
             or not all(_valid_policy_domain(rule) for rule in rules)
             or any(previous >= current for previous, current in pairwise(rules))):
         raise FilteringError('Feed helper returned invalid policy owners')
+    if parsed['skipped_records']:
+        logging.warning('DNS filtering feed %s ignored %d unsupported RPZ record(s)',
+                        name, parsed['skipped_records'])
     changed = _store_feed(name, config, result, parsed, store, desired_path, generation, now)
     return {'status': 'accepted' if changed else 'unchanged', 'rule_count': parsed['rule_count'],
             'serial': parsed['serial']}
@@ -1655,7 +1733,7 @@ def defer_boot_verification(config, runtime=RUNTIME_DIR):
             _write_json(runtime / 'publication.json', {
                 'previous': _EMPTY_LUA.decode('ascii'), 'policies': sorted(_policy_names(lua)),
             })
-        _write_json(runtime / 'desired.json', {**config, '_generation': uuid4().hex})
+        _write_json(runtime / 'desired.json', _desired_snapshot(config, uuid4().hex))
 
 
 def prepare(config, store=STORE_DIR, runtime=RUNTIME_DIR, publish=True):
@@ -1663,7 +1741,7 @@ def prepare(config, store=STORE_DIR, runtime=RUNTIME_DIR, publish=True):
     runtime = Path(runtime)
     ensure_include(runtime)
     with publication_lock():
-        _write_json(runtime / 'desired.json', {**normalized, '_generation': uuid4().hex})
+        _write_json(runtime / 'desired.json', _desired_snapshot(normalized, uuid4().hex))
         if publish:
             manifest = _recover_manifest(Path(store) / 'manifest.json')
             return _managed_zones(normalized, manifest, runtime, store)
@@ -1761,16 +1839,71 @@ def _record_failure(name, error, url_hash=None, store=STORE_DIR, desired_path=No
             _prune_store(store, manifest)
 
 
-def _read_snapshot(path=DESIRED_CONFIG):
+def _desired_snapshot(config, generation):
+    return {
+        **config,
+        '_generation': generation,
+        '_schema_version': DESIRED_CONFIG_VERSION,
+    }
+
+
+def _fit_legacy_aggregate_limit(config):
+    limits = {name: settings['max_size'] for name, settings in config['list'].items()}
+    total = sum(limits.values())
+    if total <= MAX_TOTAL_DOWNLOAD_MIB:
+        return config, False
+
+    available = MAX_TOTAL_DOWNLOAD_MIB - len(limits)
+    weight_total = total - len(limits)
+    fitted = {name: 1 + (limit - 1) * available // weight_total
+              for name, limit in limits.items()}
+    remaining = MAX_TOTAL_DOWNLOAD_MIB - sum(fitted.values())
+    order = sorted(
+        limits,
+        key=lambda name: (-((limits[name] - 1) * available % weight_total), name),
+    )
+    for name in order:
+        if not remaining:
+            break
+        if fitted[name] < limits[name]:
+            fitted[name] += 1
+            remaining -= 1
+
+    return {
+        **config,
+        'list': {
+            name: {**settings, 'max_size': fitted[name]}
+            for name, settings in config['list'].items()
+        },
+    }, True
+
+
+def _read_snapshot(path=DESIRED_CONFIG, migrate=False):
     raw = _optional_file(path, MAX_DESIRED_BYTES)
     if raw is None:
         return None, None
     try:
         data = json.loads(raw)
-        config = normalize_filtering(data)
+        if not isinstance(data, dict):
+            raise ValueError
         generation = data.get('_generation')
         if generation is not None and not (isinstance(generation, str)
                                            and re.fullmatch(r'[0-9a-f]{32}', generation)):
+            raise ValueError
+        version = data.get('_schema_version')
+        if version is None:
+            config = normalize_filtering(data, enforce_aggregate_limit=False)
+            config, limits_changed = _fit_legacy_aggregate_limit(config)
+            if migrate:
+                generation = generation or uuid4().hex
+                _write_json(path, _desired_snapshot(config, generation))
+                if limits_changed:
+                    logging.warning(
+                        'DNS filtering: migrated legacy feed limits to fit the %s MiB '
+                        'aggregate download limit', MAX_TOTAL_DOWNLOAD_MIB)
+        elif type(version) is int and version == DESIRED_CONFIG_VERSION:
+            config = normalize_filtering(data)
+        else:
             raise ValueError
     except (RecursionError, ValueError) as error:
         raise FilteringError('DNS filtering desired configuration is unreadable') from error
@@ -1783,7 +1916,7 @@ def _read_desired(path=DESIRED_CONFIG):
 
 def _save_desired(path, config):
     if any(config.values()):
-        _write_json(path, {**config, '_generation': uuid4().hex})
+        _write_json(path, _desired_snapshot(config, uuid4().hex))
     else:
         Path(path).unlink(missing_ok=True)
 
@@ -1815,7 +1948,7 @@ def run_worker(store=STORE_DIR, runtime=RUNTIME_DIR, fetch=fetch_url,
     in_flight = runtime / 'in-flight.json'
     current = int(time.time() if now is None else now)
     with publication_lock():
-        config, generation = _read_snapshot(desired_path)
+        config, generation = _read_snapshot(desired_path, migrate=True)
         if not config or not any(config.values()):
             return {'status': 'unconfigured'}
         try:

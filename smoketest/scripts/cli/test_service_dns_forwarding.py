@@ -71,12 +71,13 @@ class TestServicePowerDNS(VyOSUnitTestSHIM.TestCase):
     def test_filtering_reload_and_removal_preserve_resolver(self):
         zone = 'dns-filtering.example'
         name = f'ads.{zone}'
+        underscored_name = f'_dmarc.{zone}'
         exception = f'needed.{zone}'
         nonexistent = f'missing.{zone}'
         wildcard_base = f'sub.{zone}'
         wildcard_name = f'nested.{wildcard_base}'
         self.cli_set(base_path + ['allow-from', '127.0.0.1/32'])
-        for record in ('ads', 'needed', 'sub', 'nested.sub'):
+        for record in ('ads', '_dmarc', 'needed', 'sub', 'nested.sub'):
             self.cli_set(base_path + ['authoritative-domain', zone, 'records',
                                       'a', record, 'address', '192.0.2.10'])
         self.cli_commit()
@@ -105,13 +106,16 @@ class TestServicePowerDNS(VyOSUnitTestSHIM.TestCase):
         check_answer(name, 'NOERROR')
         check_answer(wildcard_name, 'NOERROR')
         self.cli_set(filtering + ['block-domain', name])
+        self.cli_set(filtering + ['block-domain', underscored_name])
         self.cli_set(filtering + ['block-domain', exception])
         self.cli_set(filtering + ['block-domain', f'*.{wildcard_base}'])
         self.cli_set(filtering + ['allow-domain', exception])
         self.cli_commit()
         self.assertEqual(pid(), previous)
         self.assertIn(f'{name}.', control('dump-rpz', 'vyos-block', '-'))
+        self.assertIn(f'{underscored_name}.', control('dump-rpz', 'vyos-block', '-'))
         check_answer(name, 'NXDOMAIN', blocked=True)
+        check_answer(underscored_name, 'NXDOMAIN', blocked=True)
         check_answer(exception, 'NOERROR')
         check_answer(nonexistent, 'NXDOMAIN')
         check_answer(wildcard_base, 'NOERROR')
@@ -139,6 +143,18 @@ class TestServicePowerDNS(VyOSUnitTestSHIM.TestCase):
         with self.assertRaises(subprocess.CalledProcessError) as error:
             control('dump-rpz', 'vyos-block', '-')
         self.assertIn('No RPZ zone named vyos-block', error.exception.output)
+
+    def test_filtering_list_limits_fit_the_aggregate_download_budget(self):
+        list_path = base_path + ['filtering', 'list']
+        for index in range(8):
+            entry = list_path + [f'feed-{index}']
+            self.cli_set(entry + ['url', 'https://example.org/rpz'])
+            self.cli_set(entry + ['disable'])
+        self.cli_commit()
+
+        self.cli_set(list_path + ['feed-0', 'max-size', '9'])
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
 
     def test_basic_forwarding(self):
         # Check basic DNS forwarding settings

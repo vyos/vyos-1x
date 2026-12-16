@@ -121,7 +121,7 @@
                       </leafNode>
                       <leafNode name="max-size">
                         <properties>
-                          <help>Maximum downloaded feed size in MiB</help>
+                          <help>Maximum feed download size; all configured limits total at most 64 MiB</help>
                           <valueHelp>
                             <format>u32:1-32</format>
                             <description>Maximum feed download size in MiB</description>
@@ -130,7 +130,7 @@
                             <validator name="numeric" argument="--range 1-32"/>
                           </constraint>
                         </properties>
-                        <defaultValue>32</defaultValue>
+                        <defaultValue>8</defaultValue>
                       </leafNode>
                       <leafNode name="disable">
                         <properties>

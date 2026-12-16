@@ -362,6 +362,7 @@ def _apply_filtering(filtering, verify_loaded=False):
 def _apply(dns):
     systemd_service = 'pdns-recursor.service'
     invalid_desired = False
+    hostsd_reload = None
     try:
         previous = dns_filtering._read_desired()
     except dns_filtering.FilteringError as error:
@@ -388,7 +389,7 @@ def _apply(dns):
         _apply_filtering(filtering)
     else:
         _systemctl('daemon-reload')
-        _apply_resolver(dns)
+        hostsd_reload = _apply_resolver(dns)
         manage_filtering = any(filtering.values()) or previous is not None or invalid_desired
         with dns_filtering.recursor_reload_lock(timeout=30):
             starting = not dns_filtering.resolver_is_running()
@@ -404,6 +405,9 @@ def _apply(dns):
                 if starting:
                     _restore_startup_policy(error)
                 raise
+        if hostsd_reload is not None:
+            client, reloads = hostsd_reload
+            client.acknowledge_recursor_reload(reloads)
 
 
 def _restore_startup_policy(error):
@@ -460,7 +464,8 @@ def _apply_resolver(dns):
         hc.add_authoritative_zones([
             zone['name'] for zone in dns['authoritative_zones']
         ])
-    hc.apply()
+    result = hc.apply(defer_recursor_reload=True)
+    return hc, result.get('pending_reloads', {})
 
 
 def _schedule_filtering_timer(dns):

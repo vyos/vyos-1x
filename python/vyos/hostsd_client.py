@@ -126,6 +126,13 @@ class Client(object):
         }
         self._communicate(msg)
 
-    def apply(self):
+    def apply(self, defer_recursor_reload=False):
         msg = {'op': 'apply'}
+        if defer_recursor_reload:
+            msg['defer_recursor_reload'] = True
+        response = self._communicate(msg)
+        return response
+
+    def acknowledge_recursor_reload(self, reloads):
+        msg = {'op': 'ack_recursor_reload', 'reloads': reloads}
         return self._communicate(msg)

@@ -240,7 +240,7 @@ import logging
 import threading
 import zmq
 
-from voluptuous import Schema, MultipleInvalid, Required, Any
+from voluptuous import Schema, MultipleInvalid, Optional, Required, Any
 from collections import OrderedDict
 from vyos import dns_filtering
 from vyos.utils.file import makedir
@@ -288,12 +288,14 @@ STATE = {
 
 # the base schema that every received message must be in
 base_schema = Schema({
-    Required('op'): Any('add', 'delete', 'set', 'get', 'apply'),
+    Required('op'): Any('add', 'delete', 'set', 'get', 'apply', 'ack_recursor_reload'),
     'type': Any('name_servers',
         'name_server_tags_recursor', 'name_server_tags_system',
         'forward_zones', 'authoritative_zones', 'search_domains',
         'hosts', 'host_name'),
     'data': Any(list, dict),
+    'defer_recursor_reload': bool,
+    'reloads': {str: int},
     'tag': str,
     'tag_regex': str
     })
@@ -391,9 +393,14 @@ msg_schema_map = {
         'set': host_name_add_schema
         },
     None: {
-        'apply': op_schema
-        }
+        'apply': op_schema.extend({
+            Optional('defer_recursor_reload'): bool,
+        }),
+        'ack_recursor_reload': op_schema.extend({
+            'reloads': {Optional(str): int},
+        }, required=True),
     }
+}
 
 def validate_schema(data):
     base_schema(data)
@@ -414,10 +421,21 @@ PDNS_REC_RELOAD_EVENT = threading.Event()
 PDNS_REC_RETRY_MAX = 60
 PDNS_REC_RELOAD_COMMANDS = (('reload-lua-config', 60), ('reload-zones', 10))
 PDNS_REC_RENDER_RETRY = set()
+PDNS_REC_RELOAD_SEQUENCE = 0
 
 def _queue_recursor_reload(command):
+    global PDNS_REC_RELOAD_SEQUENCE
     with PDNS_REC_PENDING_LOCK:
-        PDNS_REC_PENDING[command] = PDNS_REC_PENDING.get(command, 0) + 1
+        PDNS_REC_RELOAD_SEQUENCE += 1
+        PDNS_REC_PENDING[command] = PDNS_REC_RELOAD_SEQUENCE
+
+def _acknowledge_recursor_reload(reloads):
+    with PDNS_REC_PENDING_LOCK:
+        for command, sequence in reloads.items():
+            if PDNS_REC_PENDING.get(command, sequence + 1) <= sequence:
+                PDNS_REC_PENDING.pop(command, None)
+        if PDNS_REC_PENDING:
+            PDNS_REC_RELOAD_EVENT.set()
 
 def pdns_rec_control(command, timeout):
     if not process_named_running('pdns_recursor'):
@@ -441,6 +459,16 @@ def _run_pending_reloads(pending):
     for command, timeout in PDNS_REC_RELOAD_COMMANDS:
         if command not in pending:
             continue
+        if command == 'reload-lua-config':
+            try:
+                if dns_filtering.apply_in_progress():
+                    done = False
+                    continue
+                dns_filtering.check_reload_memory()
+            except (OSError, dns_filtering.FilteringError) as error:
+                logger.warning('Deferring recursor Lua reload: %s', error)
+                done = False
+                continue
         if not pdns_rec_control(command, timeout=timeout):
             done = False
             continue
@@ -653,6 +681,7 @@ def handle_message(msg):
         else:
             raise ValueError(f'Operation "{op}" unknown data type "{_type}"')
     elif op == 'apply':
+        defer_recursor_reload = msg.get('defer_recursor_reload', False)
         logger.info(f"Applying {STATE['changes']} changes")
         try:
             make_resolv_conf(STATE)
@@ -663,8 +692,14 @@ def handle_message(msg):
                 if PDNS_REC_PENDING:
                     PDNS_REC_RELOAD_EVENT.set()
         logger.info("Success")
-        result = {'message': f'Applied {STATE["changes"]} changes'}
+        with PDNS_REC_PENDING_LOCK:
+            pending_reloads = dict(PDNS_REC_PENDING) if defer_recursor_reload else {}
+        result = {'message': f'Applied {STATE["changes"]} changes',
+                  'pending_reloads': pending_reloads}
         STATE['changes'] = 0
+    elif op == 'ack_recursor_reload':
+        _acknowledge_recursor_reload(get_option(msg, 'reloads'))
+        result = {'message': 'Acknowledged recursor reload'}
 
     else:
         raise ValueError(f"Unknown operation {op}")
