@@ -564,12 +564,13 @@ class VPPControl:
             # Without the driver frame overhead the L3 limit is unknown.
             return None
 
-        # VPP programs the NIC with (L3 MTU + hi->frame_overhead -
-        # driver_frame_overhead); hi->frame_overhead for a DPDK Ethernet
-        # interface is Ethernet header (14) + two QinQ VLAN tags (8) = 22. So the
-        # largest settable L3 MTU is (max_mtu + driver_frame_overhead - 22).
+        # VPP limits the NIC frame to max_mtu plus the smaller of the driver
+        # frame overhead and its own: Ethernet header (14) + two QinQ VLAN
+        # tags (8) = 22. The largest L3 MTU is that frame minus 22, so never
+        # above max_mtu
         l2_frame_overhead = 14 + 8
-        return max_mtu + int(overhead.group(1)) - l2_frame_overhead
+        driver_overhead = int(overhead.group(1))
+        return max_mtu + min(driver_overhead, l2_frame_overhead) - l2_frame_overhead
 
     @_Decorators.api_call
     def get_sw_if_dev_type(self, ifname: str) -> int | None:
