@@ -114,11 +114,22 @@ class DNSFilteringTests(unittest.TestCase):
                              dns_filtering.DESIRED_CONFIG_VERSION)
             self.assertEqual(dns_filtering._read_snapshot(path), (config, generation))
 
+    def test_migrated_limits_keep_existing_verified_artifacts_until_replaced(self):
+        settings = {'url': 'https://example.org/rpz', 'max_size': 22}
+        entry = {
+            'url_hash': dns_filtering._url_hash(settings),
+            'download_bytes': 25 * 1024 * 1024,
+        }
+        self.assertTrue(dns_filtering._eligible(entry, settings))
+        self.assertFalse(dns_filtering._eligible(
+            entry, {**settings, '_max_size_explicit': True}))
+
     def test_prepare_round_trips_enabled_feed(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             config = {
-                'list': {'enabled': {'url': 'https://example.org/rpz'},
+                'list': {'enabled': {'url': 'https://example.org/rpz',
+                                     '_max_size_explicit': True},
                          'disabled': {'url': 'https://example.org/rpz', 'disable': None}},
             }
             normalized = dns_filtering.normalize_filtering(config)
@@ -751,6 +762,7 @@ wildcard.example CNAME *.
         client.apply.assert_called_once_with(defer_recursor_reload=True)
 
     def test_hostsd_lua_reload_is_deferred_and_memory_checked(self):
+        from contextlib import nullcontext
         from helper import prepare_module
 
         hostsd = prepare_module(
@@ -759,26 +771,30 @@ wildcard.example CNAME *.
         )
         pending = {'reload-lua-config': 1}
         with (patch.object(hostsd.dns_filtering, 'apply_in_progress', return_value=True),
-              patch.object(hostsd.dns_filtering, 'check_reload_memory') as memory_check,
+              patch.object(hostsd.dns_filtering, 'recursor_reload_guard') as guard,
               patch.object(hostsd, 'pdns_rec_control') as reload):
             self.assertFalse(hostsd._run_pending_reloads(pending))
-        memory_check.assert_not_called()
+        guard.assert_not_called()
         reload.assert_not_called()
 
         with (patch.object(hostsd.dns_filtering, 'apply_in_progress', return_value=False),
-              patch.object(hostsd.dns_filtering, 'check_reload_memory',
-                           side_effect=dns_filtering.FilteringError('low memory')) as memory_check,
+              patch.object(hostsd.dns_filtering, 'recursor_reload_guard',
+                           side_effect=dns_filtering.FilteringError('low memory')) as guard,
               patch.object(hostsd, 'pdns_rec_control') as reload):
             self.assertFalse(hostsd._run_pending_reloads(pending))
-        memory_check.assert_called_once_with()
+        guard.assert_called_once_with()
         reload.assert_not_called()
 
+        hostsd.PDNS_REC_PENDING.clear()
+        hostsd.PDNS_REC_PENDING.update(pending)
         with (patch.object(hostsd.dns_filtering, 'apply_in_progress', return_value=False),
-              patch.object(hostsd.dns_filtering, 'check_reload_memory') as memory_check,
+              patch.object(hostsd.dns_filtering, 'recursor_reload_guard',
+                           return_value=nullcontext()) as guard,
               patch.object(hostsd, 'pdns_rec_control', return_value=True) as reload):
             self.assertTrue(hostsd._run_pending_reloads(pending))
-        memory_check.assert_called_once_with()
+        guard.assert_called_once_with()
         reload.assert_called_once_with('reload-lua-config', timeout=60)
+        self.assertNotIn('reload-lua-config', hostsd.PDNS_REC_PENDING)
 
     def test_hostsd_acknowledges_only_reload_generations_included_by_config_apply(self):
         from helper import prepare_module
@@ -790,8 +806,10 @@ wildcard.example CNAME *.
         hostsd.validate_schema({
             'op': 'ack_recursor_reload',
             'reloads': {'reload-lua-config': 4},
+            'instance': hostsd.PDNS_REC_INSTANCE,
         })
-        hostsd.validate_schema({'op': 'ack_recursor_reload', 'reloads': {}})
+        hostsd.validate_schema({'op': 'ack_recursor_reload', 'reloads': {},
+                                'instance': hostsd.PDNS_REC_INSTANCE})
         hostsd.PDNS_REC_PENDING.clear()
         hostsd.PDNS_REC_RELOAD_SEQUENCE = 0
         hostsd._queue_recursor_reload('reload-lua-config')
@@ -799,10 +817,16 @@ wildcard.example CNAME *.
         hostsd._queue_recursor_reload('reload-lua-config')
         newer = hostsd.PDNS_REC_PENDING['reload-lua-config']
 
-        hostsd._acknowledge_recursor_reload(included)
+        hostsd._acknowledge_recursor_reload(included, hostsd.PDNS_REC_INSTANCE)
         self.assertEqual(hostsd.PDNS_REC_PENDING['reload-lua-config'], newer)
-        hostsd._acknowledge_recursor_reload({'reload-lua-config': newer})
+        hostsd._acknowledge_recursor_reload(
+            {'reload-lua-config': newer}, hostsd.PDNS_REC_INSTANCE)
         self.assertFalse(hostsd.PDNS_REC_PENDING)
+        hostsd._queue_recursor_reload('reload-lua-config')
+        hostsd._acknowledge_recursor_reload(
+            {'reload-lua-config': hostsd.PDNS_REC_PENDING['reload-lua-config']},
+            'stale-instance')
+        self.assertIn('reload-lua-config', hostsd.PDNS_REC_PENDING)
 
     def test_hostsd_accepts_apply_with_or_without_deferral(self):
         from voluptuous import MultipleInvalid
@@ -816,6 +840,17 @@ wildcard.example CNAME *.
         hostsd.validate_schema({'op': 'apply', 'defer_recursor_reload': True})
         with self.assertRaises(MultipleInvalid):
             hostsd.validate_schema({'op': 'apply', 'defer_recursor_reload': 'yes'})
+        with tempfile.TemporaryDirectory() as temporary:
+            hostsd.STATE_FILE = Path(temporary) / 'missing' / 'state.json'
+            hostsd.PDNS_REC_PENDING.clear()
+            self.assertEqual(
+                hostsd.handle_message({
+                    'op': 'ack_recursor_reload',
+                    'reloads': {},
+                    'instance': hostsd.PDNS_REC_INSTANCE,
+                }),
+                {'message': 'Acknowledged recursor reload'},
+            )
 
     def test_conf_mode_acknowledges_deferred_hostsd_reloads_after_resolver_apply(self):
         from contextlib import nullcontext
@@ -828,18 +863,78 @@ wildcard.example CNAME *.
         )
         client = MagicMock()
         reloads = {'reload-lua-config': 12}
+        reload_instance = 'hostsd-instance'
         config = {
             'filtering_only': False,
             'filtering_config': dns_filtering.normalize_filtering({}),
         }
+        events = []
+        client.acknowledge_recursor_reload.side_effect = (
+            lambda *_: events.append('acknowledge'))
+
+        def systemctl(*args, **_):
+            events.append(('systemctl', args))
+
+        def apply_resolver(*_):
+            events.append('apply-resolver')
+            return client, reloads, reload_instance
+
         with (patch.object(forwarding.dns_filtering, '_read_desired', return_value=None),
-              patch.object(forwarding, '_systemctl'),
-              patch.object(forwarding, '_apply_resolver', return_value=(client, reloads)),
+              patch.object(forwarding, '_systemctl', side_effect=systemctl),
+              patch.object(forwarding, '_apply_resolver', side_effect=apply_resolver),
               patch.object(forwarding.dns_filtering, 'resolver_is_running', return_value=True),
               patch.object(forwarding.dns_filtering, 'recursor_reload_lock',
                            side_effect=lambda **_: nullcontext())):
             forwarding._apply(config)
-        client.acknowledge_recursor_reload.assert_called_once_with(reloads)
+        client.acknowledge_recursor_reload.assert_called_once_with(reloads, reload_instance)
+        restart = ('systemctl', ('reload-or-restart', 'pdns-recursor.service'))
+        self.assertLess(events.index('apply-resolver'), events.index(restart))
+        self.assertGreater(events.index('acknowledge'), events.index(restart))
+
+        events.clear()
+
+        def fail_restart(*args, **_):
+            events.append(('systemctl', args))
+            if args[0] == 'reload-or-restart':
+                raise forwarding.ConfigError('resolver restart failed')
+
+        with (patch.object(forwarding.dns_filtering, '_read_desired', return_value=None),
+              patch.object(forwarding, '_systemctl', side_effect=fail_restart),
+              patch.object(forwarding, '_apply_resolver', side_effect=apply_resolver),
+              patch.object(forwarding.dns_filtering, 'resolver_is_running', return_value=True),
+              patch.object(forwarding.dns_filtering, 'recursor_reload_lock',
+                           side_effect=lambda **_: nullcontext())):
+            with self.assertRaisesRegex(forwarding.ConfigError, 'resolver restart failed'):
+                forwarding._apply(config)
+        self.assertNotIn('acknowledge', events)
+
+    def test_startup_policy_rolls_back_if_deferral_state_cannot_be_saved(self):
+        from contextlib import nullcontext
+        from helper import prepare_module
+
+        forwarding = prepare_module(
+            str(Path(__file__).resolve().parents[1] / 'conf_mode/service_dns_forwarding.py'),
+            'dns_forwarding_startup_rollback_test',
+        )
+        config = {
+            'filtering_only': False,
+            'filtering_config': dns_filtering.normalize_filtering({
+                'block_domain': ['blocked.example'],
+            }),
+        }
+        with (patch.object(forwarding.dns_filtering, '_read_desired', return_value=None),
+              patch.object(forwarding, '_systemctl'),
+              patch.object(forwarding, '_apply_resolver',
+                           return_value=(None, {}, 'instance')),
+              patch.object(forwarding.dns_filtering, 'resolver_is_running', return_value=False),
+              patch.object(forwarding.dns_filtering, 'boot_policy',
+                           side_effect=lambda *_: nullcontext()),
+              patch.object(forwarding, '_apply_filtering',
+                           side_effect=OSError('deferred state is unwritable')),
+              patch.object(forwarding, '_restore_startup_policy') as restore):
+            with self.assertRaisesRegex(OSError, 'deferred state is unwritable'):
+                forwarding._apply(config)
+        restore.assert_called_once()
 
     def test_failed_recovery_backs_off_instead_of_reloading_every_tick(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1034,6 +1129,34 @@ wildcard.example CNAME *.
             with patch.object(dns_filtering, '_available_memory',
                               side_effect=AssertionError('no RPZ reload needs a memory check')):
                 dns_filtering.check_reload_memory(empty_runtime)
+
+    def test_hostsd_reload_memory_guard_counts_policy_before_staged_include(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime = Path(temporary)
+            previous = dns_filtering.render_lua([
+                ('sample', '/run/old.rpz', 500_000, 'block'),
+            ])
+            candidate = dns_filtering.render_lua([
+                ('sample', '/run/new.rpz', 1_000, 'block'),
+            ])
+            (runtime / 'recursor.conf.lua').write_text(candidate, encoding='ascii')
+            (runtime / 'publication.json').write_text(json.dumps({
+                'previous': previous,
+                'policies': ['vyos-sample'],
+            }), encoding='ascii')
+            zones = dns_filtering._lua_zones(candidate)
+            required = dns_filtering._activation_memory_required(previous, zones)
+
+            with patch.object(dns_filtering, '_available_memory',
+                              return_value=required - 1):
+                with self.assertRaisesRegex(dns_filtering.FilteringError,
+                                            'memory headroom'):
+                    with dns_filtering.recursor_reload_guard(runtime):
+                        self.fail('staged policy was incorrectly admitted')
+
+            with patch.object(dns_filtering, '_available_memory', return_value=required):
+                with dns_filtering.recursor_reload_guard(runtime):
+                    pass
 
     def test_activation_preserves_previous_policy_when_overlap_headroom_is_low(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -56,6 +56,12 @@ def get_config(config=None):
                                get_first_key=True,
                                with_recursive_defaults=True)
 
+    filtering = dns.get('filtering', {})
+    if isinstance(filtering, dict) and isinstance(filtering.get('list'), dict):
+        for name, settings in filtering['list'].items():
+            settings['_max_size_explicit'] = conf.exists(
+                base + ['filtering', 'list', name, 'max-size'])
+
     dns['config_file'] = pdns_rec_config_file
     dns['config_dir'] = os.path.dirname(pdns_rec_config_file)
     try:
@@ -401,13 +407,13 @@ def _apply(dns):
         if manage_filtering:
             try:
                 _apply_filtering(filtering, verify_loaded=starting or filtering == previous)
-            except ConfigError as error:
+            except (ConfigError, OSError) as error:
                 if starting:
                     _restore_startup_policy(error)
                 raise
         if hostsd_reload is not None:
-            client, reloads = hostsd_reload
-            client.acknowledge_recursor_reload(reloads)
+            client, reloads, reload_instance = hostsd_reload
+            client.acknowledge_recursor_reload(reloads, reload_instance)
 
 
 def _restore_startup_policy(error):
@@ -465,7 +471,7 @@ def _apply_resolver(dns):
             zone['name'] for zone in dns['authoritative_zones']
         ])
     result = hc.apply(defer_recursor_reload=True)
-    return hc, result.get('pending_reloads', {})
+    return hc, result.get('pending_reloads', {}), result.get('reload_instance')
 
 
 def _schedule_filtering_timer(dns):

@@ -238,6 +238,7 @@ import traceback
 import re
 import logging
 import threading
+from uuid import uuid4
 import zmq
 
 from voluptuous import Schema, MultipleInvalid, Optional, Required, Any
@@ -296,6 +297,7 @@ base_schema = Schema({
     'data': Any(list, dict),
     'defer_recursor_reload': bool,
     'reloads': {str: int},
+    'instance': str,
     'tag': str,
     'tag_regex': str
     })
@@ -397,6 +399,7 @@ msg_schema_map = {
             Optional('defer_recursor_reload'): bool,
         }),
         'ack_recursor_reload': op_schema.extend({
+            'instance': str,
             'reloads': {Optional(str): int},
         }, required=True),
     }
@@ -422,6 +425,7 @@ PDNS_REC_RETRY_MAX = 60
 PDNS_REC_RELOAD_COMMANDS = (('reload-lua-config', 60), ('reload-zones', 10))
 PDNS_REC_RENDER_RETRY = set()
 PDNS_REC_RELOAD_SEQUENCE = 0
+PDNS_REC_INSTANCE = uuid4().hex
 
 def _queue_recursor_reload(command):
     global PDNS_REC_RELOAD_SEQUENCE
@@ -429,10 +433,13 @@ def _queue_recursor_reload(command):
         PDNS_REC_RELOAD_SEQUENCE += 1
         PDNS_REC_PENDING[command] = PDNS_REC_RELOAD_SEQUENCE
 
-def _acknowledge_recursor_reload(reloads):
+def _acknowledge_recursor_reload(reloads, instance):
+    if instance != PDNS_REC_INSTANCE:
+        logger.info('Ignoring recursor reload acknowledgement from an old hostsd instance')
+        return
     with PDNS_REC_PENDING_LOCK:
         for command, sequence in reloads.items():
-            if PDNS_REC_PENDING.get(command, sequence + 1) <= sequence:
+            if PDNS_REC_PENDING.get(command) == sequence:
                 PDNS_REC_PENDING.pop(command, None)
         if PDNS_REC_PENDING:
             PDNS_REC_RELOAD_EVENT.set()
@@ -464,12 +471,15 @@ def _run_pending_reloads(pending):
                 if dns_filtering.apply_in_progress():
                     done = False
                     continue
-                dns_filtering.check_reload_memory()
+                with dns_filtering.recursor_reload_guard():
+                    reloaded = pdns_rec_control(command, timeout=timeout)
             except (OSError, dns_filtering.FilteringError) as error:
                 logger.warning('Deferring recursor Lua reload: %s', error)
                 done = False
                 continue
-        if not pdns_rec_control(command, timeout=timeout):
+        else:
+            reloaded = pdns_rec_control(command, timeout=timeout)
+        if not reloaded:
             done = False
             continue
         with PDNS_REC_PENDING_LOCK:
@@ -695,11 +705,13 @@ def handle_message(msg):
         with PDNS_REC_PENDING_LOCK:
             pending_reloads = dict(PDNS_REC_PENDING) if defer_recursor_reload else {}
         result = {'message': f'Applied {STATE["changes"]} changes',
-                  'pending_reloads': pending_reloads}
+                  'pending_reloads': pending_reloads,
+                  'reload_instance': PDNS_REC_INSTANCE}
         STATE['changes'] = 0
     elif op == 'ack_recursor_reload':
-        _acknowledge_recursor_reload(get_option(msg, 'reloads'))
-        result = {'message': 'Acknowledged recursor reload'}
+        _acknowledge_recursor_reload(get_option(msg, 'reloads'),
+                                     get_option(msg, 'instance'))
+        return {'message': 'Acknowledged recursor reload'}
 
     else:
         raise ValueError(f"Unknown operation {op}")

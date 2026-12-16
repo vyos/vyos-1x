@@ -174,6 +174,11 @@ def normalize_filtering(config, enforce_aggregate_limit=True):
             'url': url, 'update_interval': interval, 'max_size': max_size,
             'disable': 'disable' in value and value['disable'] is not False,
         }
+        if '_max_size_explicit' in value:
+            explicit = value['_max_size_explicit']
+            if type(explicit) is not bool:
+                raise FilteringError(f'Invalid max-size provenance for {name}')
+            result['list'][name]['_max_size_explicit'] = explicit
     if (enforce_aggregate_limit
             and sum(settings['max_size'] for settings in result['list'].values())
             > MAX_TOTAL_DOWNLOAD_MIB):
@@ -1046,8 +1051,11 @@ def _url_hash(settings):
 
 
 def _eligible(entry, settings):
+    max_size = settings['max_size']
+    if not settings.get('_max_size_explicit', False):
+        max_size = 32
     return (entry.get('url_hash') == _url_hash(settings)
-            and 0 < entry.get('download_bytes', 0) <= settings['max_size'] * 1024 * 1024)
+            and 0 < entry.get('download_bytes', 0) <= max_size * 1024 * 1024)
 
 
 def _managed_zones(config, manifest, runtime=RUNTIME_DIR, store=STORE_DIR,
@@ -1392,16 +1400,30 @@ def _activation_memory_required(previous, zones, initial_load=False):
     return 32 * 1024 * 1024 + 256 * (resident_rules + candidate_rules)
 
 
+def _check_reload_memory_locked(runtime):
+    raw = _optional_file(Path(runtime) / 'recursor.conf.lua', MAX_DESIRED_BYTES)
+    try:
+        current = (raw or _EMPTY_LUA).decode('ascii')
+    except UnicodeDecodeError as error:
+        raise FilteringError('DNS filtering policy include is not valid ASCII') from error
+    publication = _publication_state(runtime)
+    previous = publication['previous'] if publication else current
+    zones = _lua_zones(current)
+    if zones and _available_memory() < _activation_memory_required(previous, zones):
+        raise FilteringError('Not enough memory headroom to reload DNS filtering policy')
+
+
 def check_reload_memory(runtime=RUNTIME_DIR):
     with publication_lock():
-        raw = _optional_file(Path(runtime) / 'recursor.conf.lua', MAX_DESIRED_BYTES)
-        try:
-            current = (raw or _EMPTY_LUA).decode('ascii')
-        except UnicodeDecodeError as error:
-            raise FilteringError('DNS filtering policy include is not valid ASCII') from error
-        zones = _lua_zones(current)
-        if zones and _available_memory() < _activation_memory_required(current, zones):
-            raise FilteringError('Not enough memory headroom to reload DNS filtering policy')
+        _check_reload_memory_locked(runtime)
+
+
+@contextmanager
+def recursor_reload_guard(runtime=RUNTIME_DIR):
+    """Keep the policy include stable from memory admission through reload."""
+    with publication_lock():
+        _check_reload_memory_locked(runtime)
+        yield
 
 
 def reconcile(config, store=STORE_DIR, runtime=RUNTIME_DIR, dump=_zone_dump,

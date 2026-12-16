@@ -133,6 +133,6 @@ class Client(object):
         response = self._communicate(msg)
         return response
 
-    def acknowledge_recursor_reload(self, reloads):
-        msg = {'op': 'ack_recursor_reload', 'reloads': reloads}
+    def acknowledge_recursor_reload(self, reloads, instance):
+        msg = {'op': 'ack_recursor_reload', 'reloads': reloads, 'instance': instance}
         return self._communicate(msg)
