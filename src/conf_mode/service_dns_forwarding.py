@@ -56,12 +56,6 @@ def get_config(config=None):
                                get_first_key=True,
                                with_recursive_defaults=True)
 
-    filtering = dns.get('filtering', {})
-    if isinstance(filtering, dict) and isinstance(filtering.get('list'), dict):
-        for name, settings in filtering['list'].items():
-            settings['_max_size_explicit'] = conf.exists(
-                base + ['filtering', 'list', name, 'max-size'])
-
     dns['config_file'] = pdns_rec_config_file
     dns['config_dir'] = os.path.dirname(pdns_rec_config_file)
     try:

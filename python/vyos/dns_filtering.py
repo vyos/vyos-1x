@@ -174,11 +174,11 @@ def normalize_filtering(config, enforce_aggregate_limit=True):
             'url': url, 'update_interval': interval, 'max_size': max_size,
             'disable': 'disable' in value and value['disable'] is not False,
         }
-        if '_max_size_explicit' in value:
-            explicit = value['_max_size_explicit']
-            if type(explicit) is not bool:
-                raise FilteringError(f'Invalid max-size provenance for {name}')
-            result['list'][name]['_max_size_explicit'] = explicit
+        if '_pre_migration_max_size' in value:
+            previous_limit = value['_pre_migration_max_size']
+            if type(previous_limit) is not int or not max_size < previous_limit <= 32:
+                raise FilteringError(f'Invalid pre-migration max-size for {name}')
+            result['list'][name]['_pre_migration_max_size'] = previous_limit
     if (enforce_aggregate_limit
             and sum(settings['max_size'] for settings in result['list'].values())
             > MAX_TOTAL_DOWNLOAD_MIB):
@@ -1050,10 +1050,10 @@ def _url_hash(settings):
     return hashlib.sha256(settings['url'].encode('ascii')).hexdigest()
 
 
-def _eligible(entry, settings):
+def _eligible(entry, settings, *, pending=False):
     max_size = settings['max_size']
-    if not settings.get('_max_size_explicit', False):
-        max_size = 32
+    if not pending:
+        max_size = settings.get('_pre_migration_max_size', max_size)
     return (entry.get('url_hash') == _url_hash(settings)
             and 0 < entry.get('download_bytes', 0) <= max_size * 1024 * 1024)
 
@@ -1079,7 +1079,7 @@ def _managed_zones(config, manifest, runtime=RUNTIME_DIR, store=STORE_DIR,
             continue
         pending = include_pending and name in manifest['pending']
         entry = manifest['pending' if pending else 'lists'].get(name, {})
-        if not entry.get('object') or not _eligible(entry, settings):
+        if not entry.get('object') or not _eligible(entry, settings, pending=pending):
             continue
         try:
             data = _accepted_artifact(store, entry)
@@ -1377,11 +1377,12 @@ def _publication_manifest(path):
 
 def _prune_ineligible(manifest, config, generation=None):
     for section in ('lists', 'pending'):
+        pending = section == 'pending'
         for name, entry in list(manifest[section].items()):
             settings = config.get('list', {}).get(name)
             if (not settings or entry.get('url_hash') != _url_hash(settings)
-                    or (entry.get('object') and not _eligible(entry, settings))
-                    or (section == 'pending' and (not entry.get('object')
+                    or (entry.get('object') and not _eligible(entry, settings, pending=pending))
+                    or (pending and (not entry.get('object')
                         or settings.get('disable') or entry.get('generation') != generation))):
                 del manifest[section][name]
 
@@ -1891,13 +1892,12 @@ def _fit_legacy_aggregate_limit(config):
             fitted[name] += 1
             remaining -= 1
 
-    return {
-        **config,
-        'list': {
-            name: {**settings, 'max_size': fitted[name]}
-            for name, settings in config['list'].items()
-        },
-    }, True
+    lists = {}
+    for name, settings in config['list'].items():
+        lists[name] = {**settings, 'max_size': fitted[name]}
+        if fitted[name] < limits[name]:
+            lists[name]['_pre_migration_max_size'] = limits[name]
+    return {**config, 'list': lists}, True
 
 
 def _read_snapshot(path=DESIRED_CONFIG, migrate=False):

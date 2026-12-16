@@ -81,9 +81,26 @@ class DNSFilteringTests(unittest.TestCase):
         with self.assertRaisesRegex(dns_filtering.FilteringError, 'aggregate download limit'):
             dns_filtering.normalize_filtering(config)
 
-    def test_legacy_desired_snapshot_migrates_limits_to_the_aggregate_budget(self):
+    def _cache_large_feed(self, name, config, store):
+        manifest_path = store / 'manifest.json'
+        result = {
+            'download_bytes': 25 * 1024 * 1024,
+            'body_sha256': 'a' * 64,
+            'etag': '"large"',
+        }
+        parsed = dns_filtering.parse_rpz_bytes(SAMPLE_RPZ, len(SAMPLE_RPZ))
+        dns_filtering._store_feed(name, config, result, parsed, store, None, None, None)
+        manifest = dns_filtering._load_manifest(manifest_path)
+        manifest['lists'][name] = manifest['pending'].pop(name)
+        dns_filtering._write_json(manifest_path, manifest)
+        return manifest['lists'][name]['object']
+
+    def test_legacy_desired_snapshot_migrates_limits_without_withdrawing_cached_feed(self):
         with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / 'desired.json'
+            root = Path(temporary)
+            store, runtime = root / 'store', root / 'run'
+            runtime.mkdir()
+            path = runtime / 'desired.json'
             generation = 'a' * 32
             legacy = {
                 'list': {
@@ -99,6 +116,7 @@ class DNSFilteringTests(unittest.TestCase):
                 'block_domain': [],
                 '_generation': generation,
             }
+            accepted = self._cache_large_feed('list-0', legacy, store)
             path.write_text(json.dumps(legacy))
 
             with self.assertLogs(level='WARNING'):
@@ -113,23 +131,55 @@ class DNSFilteringTests(unittest.TestCase):
             self.assertEqual(persisted['_schema_version'],
                              dns_filtering.DESIRED_CONFIG_VERSION)
             self.assertEqual(dns_filtering._read_snapshot(path), (config, generation))
+            zones = dns_filtering.reconcile(config, store, runtime,
+                                            reload_config=False, generation=generation)
+            self.assertEqual([Path(zone[1]).name for zone in zones], [accepted])
 
-    def test_migrated_limits_keep_existing_verified_artifacts_until_replaced(self):
-        settings = {'url': 'https://example.org/rpz', 'max_size': 22}
-        entry = {
-            'url_hash': dns_filtering._url_hash(settings),
-            'download_bytes': 25 * 1024 * 1024,
-        }
-        self.assertTrue(dns_filtering._eligible(entry, settings))
-        self.assertFalse(dns_filtering._eligible(
-            entry, {**settings, '_max_size_explicit': True}))
+            def fetch(url, max_bytes, etag, last_modified):
+                self.assertEqual(max_bytes, config['list']['list-0']['max_size'] * 1024 * 1024)
+                return {'status': 200, 'body': SAMPLE_RPZ + b'new.example CNAME .\n'}
+
+            result = dns_filtering.update_list('list-0', config, store, fetch,
+                                               desired_path=path, generation=generation)
+            self.assertEqual(result['status'], 'accepted')
+            manifest = dns_filtering._load_manifest(store / 'manifest.json')
+            self.assertEqual(manifest['lists']['list-0']['object'], accepted)
+            self.assertIn('list-0', manifest['pending'])
+
+    def test_default_and_explicit_reductions_both_drop_oversized_cached_feed(self):
+        settings = {'url': 'https://example.org/rpz'}
+        for limit in ({}, {'max_size': 8}):
+            with self.subTest(limit=limit), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                store, runtime = root / 'store', root / 'run'
+                previous = dns_filtering.normalize_filtering({
+                    'list': {'sample': {**settings, 'max_size': 32}},
+                })
+                self._cache_large_feed('sample', previous, store)
+                dns_filtering.reconcile(previous, store, runtime,
+                                        reload_config=False, configure=True)
+                config = dns_filtering.normalize_filtering({
+                    'list': {'sample': {**settings, **limit}},
+                })
+
+                def not_modified(url, max_bytes, etag, last_modified):
+                    self.assertIsNone(etag)
+                    return {'status': 304, 'body': b''}
+
+                with self.assertRaisesRegex(dns_filtering.FilteringError,
+                                            '304 without an accepted local copy'):
+                    dns_filtering.update_list('sample', config, store, not_modified)
+                zones = dns_filtering.reconcile(config, store, runtime,
+                                                reload_config=False, configure=True)
+                self.assertEqual(zones, [])
+                self.assertNotIn('sample', dns_filtering._load_manifest(
+                    store / 'manifest.json')['lists'])
 
     def test_prepare_round_trips_enabled_feed(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             config = {
-                'list': {'enabled': {'url': 'https://example.org/rpz',
-                                     '_max_size_explicit': True},
+                'list': {'enabled': {'url': 'https://example.org/rpz'},
                          'disabled': {'url': 'https://example.org/rpz', 'disable': None}},
             }
             normalized = dns_filtering.normalize_filtering(config)
