@@ -28,6 +28,7 @@ from secrets import SystemRandom
 from shutil import rmtree
 
 from vyos.base import DeprecationWarning
+from vyos.base import Warning
 from vyos.config import Config
 from vyos.configdict import get_interface_dict
 from vyos.configdict import is_node_changed
@@ -199,6 +200,10 @@ def get_config(config=None):
 
     if is_node_changed(conf, base + [ifname, 'openvpn-option']):
         openvpn.update({'restart_required': {}})
+    # OpenVPN ignores SIGHUP during a restart pause, which is where an
+    # unreachable transport keeps it
+    if is_node_changed(conf, base + [ifname, 'bind-vrf']):
+        openvpn.update({'restart_required': {}})
     # the offload, the operating mode and the device type all decide what kind
     # of interface the data path needs, which can only change on a restart.
     # OpenVPN also applies "tun-mtu" only when it brings the interface up.
@@ -347,6 +352,9 @@ def verify_dco(openvpn):
     if 'use_lzo_compression' in openvpn:
         raise ConfigError('DCO is incompatible with "use-lzo-compression"')
 
+    if 'bind_vrf' in openvpn and openvpn['protocol'] == 'udp':
+        raise ConfigError('DCO over UDP is incompatible with "bind-vrf"')
+
     ciphers = dict_search('encryption.data_ciphers', openvpn) or []
     fallback = dict_search('encryption.data_ciphers_fallback', openvpn)
     if fallback:
@@ -377,6 +385,10 @@ def verify_dco(openvpn):
         keyword = tmp[0].lstrip('-')
         if keyword in dco_incompatible_options:
             raise ConfigError(f'DCO is incompatible with "openvpn-option {keyword}"')
+        if keyword == 'bind-dev' and openvpn['protocol'] == 'udp':
+            Warning(
+                'DCO over UDP does not send data packets via "openvpn-option bind-dev"'
+            )
         if keyword in conditional_options:
             keep = conditional_options[keyword]
             if tmp[1:] != [keep]:
@@ -396,6 +408,22 @@ def verify_shared_secret(pki: dict, interface: str, path: list, name: str):
         raise ConfigError(
             f'Invalid "{path_str}" value "{name}" on OpenVPN interface {interface}'
         )
+
+
+def verify_bind_vrf(openvpn):
+    vrf = openvpn.get('bind_vrf')
+    if not vrf:
+        return
+
+    if not interface_exists(vrf):
+        raise ConfigError(f'VRF "{vrf}" does not exist!')
+
+    for option in dict_search('openvpn_option', openvpn) or []:
+        tmp = option.split()
+        if tmp and tmp[0].lstrip('-') == 'bind-dev':
+            raise ConfigError(
+                'Cannot use "bind-vrf" together with "openvpn-option bind-dev"'
+            )
 
 
 def verify_openvpn_mtu(openvpn):
@@ -837,7 +865,7 @@ def verify(openvpn):
 
     # verify specified IP address is present on any interface on this system
     if 'local_host' in openvpn:
-        if not is_addr_assigned(openvpn['local_host']):
+        if not is_addr_assigned(openvpn['local_host'], vrf=openvpn.get('bind_vrf')):
             print('local-host IP address "{local_host}" not assigned' \
                   ' to any interface'.format(**openvpn))
 
@@ -912,6 +940,7 @@ def verify(openvpn):
             raise ConfigError('Username for authentication is missing')
 
     verify_vrf(openvpn)
+    verify_bind_vrf(openvpn)
     verify_bond_bridge_member(openvpn)
     verify_mirror_redirect(openvpn)
 
@@ -1102,7 +1131,7 @@ def apply(openvpn):
     # Allow to bind service to nonlocal address, if it virtaual-vrrp address
     # or if address will be assign later
     if 'local_host' in openvpn:
-        if not is_addr_assigned(openvpn['local_host']):
+        if not is_addr_assigned(openvpn['local_host'], vrf=openvpn.get('bind_vrf')):
             cmdl(['sysctl', '-w', 'net.ipv4.ip_nonlocal_bind=1'])
 
     # The interface type follows the data path, and OpenVPN adopts whatever it

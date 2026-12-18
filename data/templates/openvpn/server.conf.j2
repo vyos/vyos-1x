@@ -20,6 +20,9 @@ proto udp{{ protocol_modifier }}
 {% if local_host is vyos_defined %}
 local {{ local_host }}
 {% endif %}
+{% if bind_vrf is vyos_defined %}
+bind-dev {{ bind_vrf }}
+{% endif %}
 {% if mode is vyos_defined('server') and protocol is vyos_defined('udp') and local_host is not vyos_defined %}
 multihome
 {% endif %}
