@@ -30,6 +30,7 @@ from unittest import mock
 from helper import prepare_module
 
 from vyos.configtree import ConfigTree
+from vyos.configtree import ConfigTreeError
 from vyos.ifconfig.ifname_rename import blocked_renames
 from vyos.ifconfig.ifname_rename import rename_in_config
 
@@ -111,6 +112,23 @@ system {
     login {
         user eth1 {
             full-name "eth1"
+        }
+    }
+    sysctl {
+        parameter net.ipv4.conf.all.forwarding {
+            value "1"
+        }
+        parameter net.ipv4.conf.eth1.tag {
+            value "1"
+        }
+        parameter net.ipv4.conf.eth11.tag {
+            value "11"
+        }
+        parameter net.ipv4.conf.eth2.tag {
+            value "2"
+        }
+        parameter net.ipv6.conf.eth1/10.forwarding {
+            value "0"
         }
     }
 }
@@ -226,10 +244,47 @@ class TestRenameInConfig(unittest.TestCase):
         self.assertEqual(conflicts, ["interfaces bonding bond0 member "
                                      "interface eth1: 'eth23' exists already"])
 
-    def test_without_templates_only_the_interface_moves(self):
+    def _sysctl(self):
+        return sorted(self.config.list_nodes(['system', 'sysctl',
+                                              'parameter']))
+
+    def test_sysctl_parameters_follow(self):
+        changes, _ = rename(self.config, {'eth1': 'eth23'})
+        self.assertEqual(self._sysctl(), [
+            'net.ipv4.conf.all.forwarding', 'net.ipv4.conf.eth11.tag',
+            'net.ipv4.conf.eth2.tag', 'net.ipv4.conf.eth23.tag',
+            'net.ipv6.conf.eth23/10.forwarding'])
+        self.assertEqual(self._value('system', 'sysctl', 'parameter',
+                                     'net.ipv4.conf.eth23.tag', 'value'), '1')
+        self.assertIn('system sysctl parameter net.ipv4.conf.eth1.tag -> '
+                      'net.ipv4.conf.eth23.tag', changes)
+
+    def test_sysctl_parameters_swap(self):
+        rename(self.config, {'eth1': 'eth2', 'eth2': 'eth1'})
+        for ifname, value in (('eth1', '2'), ('eth2', '1')):
+            with self.subTest(ifname=ifname):
+                self.assertEqual(self._value(
+                    'system', 'sysctl', 'parameter',
+                    f'net.ipv4.conf.{ifname}.tag', 'value'), value)
+
+    def test_a_sysctl_parameter_in_the_way_is_reported(self):
+        _, conflicts = rename(self.config, {'eth1': 'eth11'})
+        self.assertIn("system sysctl parameter net.ipv4.conf.eth1.tag: "
+                      "'net.ipv4.conf.eth11.tag' exists already", conflicts)
+        self.assertEqual(self._value('system', 'sysctl', 'parameter',
+                                     'net.ipv4.conf.eth11.tag', 'value'),
+                         '11')
+
+    def test_without_templates_only_what_needs_none_moves(self):
         changes, _ = rename_in_config(self.config, {'eth1': 'eth23'},
                                       '/nonexistent')
-        self.assertEqual(changes, ['interfaces ethernet eth1 -> eth23'])
+        # sysctl keys are not marked in a template, so they still follow
+        self.assertEqual(sorted(changes), [
+            'interfaces ethernet eth1 -> eth23',
+            'system sysctl parameter net.ipv4.conf.eth1.tag -> '
+            'net.ipv4.conf.eth23.tag',
+            'system sysctl parameter net.ipv6.conf.eth1/10.forwarding -> '
+            'net.ipv6.conf.eth23/10.forwarding'])
 
     def test_a_swap(self):
         rename(self.config, {'eth1': 'eth2', 'eth2': 'eth1'})
@@ -258,7 +313,9 @@ class TestRenameInConfig(unittest.TestCase):
         self.assertIn('interfaces ethernet eth1 -> eth11', changes)
         self.assertEqual(conflicts,
                          ["protocols ospf interface eth1: 'eth11' exists "
-                          'already'])
+                          'already',
+                          'system sysctl parameter net.ipv4.conf.eth1.tag: '
+                          "'net.ipv4.conf.eth11.tag' exists already"])
         self.assertTrue(self.config.exists(
             ['protocols', 'ospf', 'interface', 'eth1', 'passive']))
         self.assertFalse(self.config.exists(
@@ -480,6 +537,12 @@ class TestRenameCommand(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def _run(self, old, new, stores, config=CONFIG, answer=True):
+        """config=None: the saved configuration can not be read"""
+        def saved(text):
+            if text is None:
+                raise ConfigTreeError('missing')
+            return ConfigTree(text)
+
         out, err = io.StringIO(), io.StringIO()
         P = 'vyos.ifconfig.ifname_store.'
         with mock.patch(P + 'load_store', side_effect=stores), \
@@ -488,7 +551,8 @@ class TestRenameCommand(unittest.TestCase):
              mock.patch(P + 'discover_devices', return_value=[]), \
              mock.patch('vyos.ifconfig.ifname_rename.TEMPLATES', TEMPLATES), \
              mock.patch.object(self.cmd, 'confirmed', return_value=answer), \
-             mock.patch.object(self.cmd, 'saved_config', return_value=config), \
+             mock.patch('vyos.utils.config.get_saved_config_tree',
+                        side_effect=lambda: saved(config)), \
              contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = self.cmd.rename_interface(old, new, assume_yes=False)
         self.save, self.sync = save, sync
@@ -537,7 +601,9 @@ class TestRenameCommand(unittest.TestCase):
         # the boot renamed eth1 to eth23 and the configuration with it, but
         # was cut short before clearing the record
         from vyos.ifconfig.ifname_store import config_digest
-        config = CONFIG.replace('ethernet eth1 {', 'ethernet eth23 {')
+        # as the rescan wrote it
+        config = ConfigTree(CONFIG.replace('ethernet eth1 {',
+                                           'ethernet eth23 {')).to_string()
         store = {**self.store,
                  'interfaces': {'eth23': 'ID_PATH=a', 'eth2': 'ID_PATH=b'},
                  'pending': {'eth1': 'eth23'}, 'renamed': {'eth1': 'eth23'},
@@ -559,8 +625,8 @@ class TestRenameCommand(unittest.TestCase):
                  mock.patch(P + 'discover_devices', return_value=[]), \
                  mock.patch('vyos.ifconfig.ifname_rename.TEMPLATES',
                             TEMPLATES), \
-                 mock.patch.object(self.cmd, 'saved_config',
-                                   return_value=CONFIG), \
+                 mock.patch('vyos.utils.config.get_saved_config_tree',
+                            side_effect=lambda: ConfigTree(CONFIG)), \
                  contextlib.redirect_stdout(out), \
                  contextlib.redirect_stderr(err):
                 rc = self.cmd.rename_interface('eth1', 'eth23', True)
@@ -571,6 +637,11 @@ class TestRenameCommand(unittest.TestCase):
         with mock.patch('builtins.input', side_effect=EOFError), \
              contextlib.redirect_stdout(io.StringIO()):
             self.assertFalse(self.cmd.confirmed())
+
+    def test_an_unreadable_configuration_is_warned_about(self):
+        rc, out = self._run('eth1', 'eth23', [self.store, self.store], None)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('could not read', out)
 
     def test_declined(self):
         rc, _ = self._run('eth1', 'eth23', [self.store], answer=False)

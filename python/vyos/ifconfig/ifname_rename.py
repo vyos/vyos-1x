@@ -27,6 +27,14 @@ _TAKES_INTERFACE = re.compile(r'list_interfaces|/ethernet-interface|\|eth\|')
 
 TEMPLATES = '/opt/vyatta/share/vyatta-cfg/templates'
 
+# a tag key naming an interface inside a longer value, which no CLI template
+# marks: system sysctl parameter net.ipv4.conf.eth3.forwarding. A VLAN
+# interface is written eth3/10 there.
+_EMBEDDED = {
+    ('system', 'sysctl', 'parameter'): re.compile(
+        r'^(net\.(?:ipv4|ipv6|mpls)\.(?:conf|neigh)\.)([^.]+)(\..+)$'),
+}
+
 _SCRATCH = 'vyos-rename-'
 _BASE = ['interfaces', 'ethernet']
 
@@ -36,6 +44,15 @@ def _mapped(value: str, renames: dict) -> str:
     if not m or m.group(2) not in renames:
         return value
     return f'{m.group(1)}{renames[m.group(2)]}{m.group(3)}'
+
+
+def _embedded(parent: list, name: str, renames: dict) -> str:
+    pattern = _EMBEDDED.get(tuple(parent))
+    m = pattern.match(name) if pattern else None
+    if not m:
+        return name
+    ifname = _mapped(m.group(2).replace('/', '.'), renames).replace('.', '/')
+    return f'{m.group(1)}{ifname}{m.group(3)}'
 
 
 def _walk(tree: dict, path: list, keys: list, leaves: list):
@@ -141,8 +158,10 @@ def rename_in_config(config, renames: dict, templates: str = None) -> tuple:
     moves = {}
     for parent, name in keys:
         target = _mapped(name, renames)
-        if (target != name and parent and config.is_tag(parent)
+        if not (target != name and parent and config.is_tag(parent)
                 and schema.takes_interface(parent)):
+            target = _embedded(parent, name, renames)
+        if target != name:
             moves.setdefault(tuple(parent), {})[name] = target
 
     # deepest first, so a parent which moves does not take a path from under

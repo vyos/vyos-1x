@@ -42,14 +42,6 @@ def list_names():
     print(' '.join(sorted(n for n in names if n.startswith('eth'))))
 
 
-def saved_config():
-    try:
-        with open(boot_config) as f:
-            return f.read()
-    except OSError:
-        return None
-
-
 def too_long(config, renames: dict) -> list:
     """VLAN interfaces whose name would outgrow the kernel's 15 characters"""
     found = []
@@ -93,7 +85,7 @@ def describe(store: dict, old: str, new: str) -> tuple:
 
 
 def rename_interface(old: str, new: str, assume_yes: bool) -> int:
-    from vyos.configtree import ConfigTree
+    from vyos.configtree import ConfigTreeError
     from vyos.ifconfig.ifname_rename import blocked_renames
     from vyos.ifconfig.ifname_rename import rename_in_config
     from vyos.ifconfig.ifname_store import RenameError
@@ -105,21 +97,21 @@ def rename_interface(old: str, new: str, assume_yes: bool) -> int:
     from vyos.ifconfig.ifname_store import save_store
     from vyos.ifconfig.ifname_store import store_lock
     from vyos.ifconfig.ifname_store import sync_link_files
+    from vyos.utils.config import get_saved_config_tree
 
     store = load_store()
-    text = saved_config()
-    config = None
-    if text is not None:
-        try:
-            config = ConfigTree(text)
-        except ValueError:
-            pass
+    try:
+        config = get_saved_config_tree()
+    except ConfigTreeError:
+        config = None
 
     # a boot cut short may have carried renames into the configuration
-    # without clearing them: what it recorded holds while the file does
+    # without clearing them: what it recorded holds while the file does. It
+    # wrote the tree's own rendering, so rendering it again matches.
     current = store
     record = store.get('renamed_config')
-    if record and text is not None and record['digest'] == config_digest(text):
+    if (record and config is not None
+            and record['digest'] == config_digest(config.to_string())):
         current = clear_renames(store, record['applied'])
 
     try:

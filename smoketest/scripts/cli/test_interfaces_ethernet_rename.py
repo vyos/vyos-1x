@@ -26,6 +26,8 @@ from vyos.utils.process import rc_cmd
 rename = '/usr/libexec/vyos/op_mode/interfaces_rename.py'
 resolver = '/usr/libexec/vyos/system/vyos-net-name-resolve.py'
 store_file = '/config/interface-mapping.json'
+boot_config = '/config/config.boot'
+backup = '/tmp/vyos-smoketest-rename-config.boot'
 status_file = '/run/vyos-net-name-resolve.json'
 link_dir = '/etc/systemd/network'
 
@@ -104,6 +106,59 @@ class EthernetRenameTest(VyOSUnitTestSHIM.TestCase):
                          '--yes')
         self.assertEqual(rc, 0, out)
         return out
+
+    def _set_arp_ignore(self, ifname, value):
+        """A per-interface sysctl parameter, saved - the rename reads the
+        saved configuration. The saved configuration is put back after."""
+        if not getattr(self, 'saved_config_kept', False):
+            rc, out = rc_cmd(f'sudo cp -p {boot_config} {backup}')
+            self.assertEqual(rc, 0, out)
+            self.addCleanup(rc_cmd, f'sudo mv {backup} {boot_config}')
+            self.saved_config_kept = True
+        key = f'net.ipv4.conf.{ifname}.arp_ignore'
+        path = ['system', 'sysctl', 'parameter', key]
+        self.cli_set(path + ['value'], value=str(value))
+        self.cli_commit()
+        self.addCleanup(self._delete_and_commit, path)
+        self.cli_save(boot_config)
+        return key
+
+    def _delete_and_commit(self, path):
+        self.cli_delete(path)
+        self.cli_commit()
+
+    def assert_sysctl(self, ifname, value):
+        rc, out = rc_cmd(f'sysctl -n net.ipv4.conf.{ifname}.arp_ignore')
+        self.assertEqual((rc, out), (0, str(value)))
+
+    def test_sysctl_parameters_follow(self):
+        # a key which names the interface inside it: left behind, the next
+        # boot rejects it once the old name is gone
+        key = self._set_arp_ignore(self.ifname, 1)
+        self.addCleanup(self._undo, self.new, self.ifname)
+        out = self._rename(self.ifname, self.new)
+        new_key = key.replace(f'.{self.ifname}.', f'.{self.new}.')
+        self.assertIn(f'system sysctl parameter {key} -> {new_key}', out)
+
+        # the running system and the saved configuration keep the old name
+        # until the boot renames both
+        self.assert_sysctl(self.ifname, 1)
+        rc, out = rc_cmd(f'sudo grep -c "parameter {key} " {boot_config}')
+        self.assertEqual(out, '1')
+
+    def test_sysctl_parameters_swap_with_their_ports(self):
+        # left as they are, each port would get the other's setting
+        if not self.other:
+            self.skipTest('a swap takes two ethernet interfaces')
+        a, b = self.other, self.ifname
+        key_a = self._set_arp_ignore(a, 1)
+        key_b = self._set_arp_ignore(b, 2)
+        self.addCleanup(self._undo, b, a)
+        out = self._rename(a, b)
+        self.assertIn(f'system sysctl parameter {key_a} -> {key_b}', out)
+        self.assertIn(f'system sysctl parameter {key_b} -> {key_a}', out)
+        self.assert_sysctl(a, 1)
+        self.assert_sysctl(b, 2)
 
     def test_a_hotplug_pass_leaves_a_renamed_port_alone(self):
         self.addCleanup(self._undo, self.new, self.ifname)
