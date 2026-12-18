@@ -118,6 +118,10 @@ def nft_rule(rule_conf, rule_id, local=False, exclude=False, limit=False, weight
     # per flow by default - only the first packet of a connection is balanced
     if 'per_packet_balancing' not in rule_conf and not restore_mark:
         output.append('ct state new')
+        # NEW also matches later packets until the first reply. An entry is
+        # confirmed once its first packet passed, so select a WAN only before.
+        if weight:
+            output.append('ct status & confirmed == 0')
 
     if limit and 'limit' in rule_conf and 'rate' in rule_conf['limit']:
         # "above" matches the traffic exceeding the rate, "below" the rest
