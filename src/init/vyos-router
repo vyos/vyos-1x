@@ -680,6 +680,9 @@ start ()
 
     bind_mount_boot
 
+    # /boot is the persistent image directory only after bind_mount_boot
+    ${vyos_libexec_dir}/vyos-mount-esp.py || log_failure_msg "could not mount EFI System Partition"
+
     disabled bind_mount_slash_config || bind_mount_slash_config
 
     disabled configure || load_bootfile || overall_status=1

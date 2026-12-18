@@ -10,7 +10,7 @@
         <children>
           <leafNode name="detail">
             <properties>
-              <help>Show Linux Kernel signature certificate issuer and subject</help>
+              <help>Show signature certificates of shim, GRUB and Linux Kernel</help>
             </properties>
             <command>${vyos_op_scripts_dir}/secure_boot.py show_detail</command>
           </leafNode>

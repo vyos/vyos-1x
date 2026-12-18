@@ -13,6 +13,7 @@
 # You should have received a copy of the GNU Lesser General Public License
 # along with this library.  If not, see <http://www.gnu.org/licenses/>.
 
+from vyos.utils.boot import is_uefi_system
 from vyos.utils.disk import device_from_id
 from vyos.utils.disk import udev_settle
 from vyos.utils.process import cmdl
@@ -60,7 +61,33 @@ def add_raid_member(raid_set_name: str, member: str, by_id: bool = False):
         raise ValueError(f"Partition {member} is already a member of RAID set {raid_set_name}")
     cmdl(['mdadm', '--add', f'/dev/{raid_set_name}', f'/dev/{member}'], stderr=STDOUT)
     disk = cmdl(['lsblk', '-ndo', 'PKNAME', f'/dev/{member}'])
-    cmdl(['grub-install', f'/dev/{disk}'], stderr=STDOUT)
+    if is_uefi_system():
+        _install_esp(f'/dev/{disk}')
+    else:
+        cmdl(['grub-install', f'/dev/{disk}'], stderr=STDOUT)
+
+def _install_esp(drive: str):
+    """
+    Install the boot loader onto the EFI System Partition of a new member
+    drive - "format disk like" copies the partition table only
+    """
+    from tempfile import TemporaryDirectory
+    from vyos.system import grub
+    from vyos.system.disk import esp_partitions
+    from vyos.system.disk import filesystem_create
+
+    esps = esp_partitions({drive})
+    if not esps:
+        raise ValueError(f'No EFI System Partition found on {drive}')
+    esp = esps[0]
+    if not cmdl(['lsblk', '-ndo', 'FSTYPE', esp]):
+        filesystem_create(esp, 'efi')
+    with TemporaryDirectory() as efi_dir:
+        cmdl(['mount', esp, efi_dir])
+        try:
+            grub.install(drive, '/boot/', efi_dir)
+        finally:
+            cmdl(['umount', efi_dir])
 
 def delete_raid_member(raid_set_name: str, member: str, by_id: bool = False):
     """
