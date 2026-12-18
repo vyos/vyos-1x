@@ -1313,6 +1313,56 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         self.assertIn(f'tcp transitory timeout: {timeout_tcp_trans}sec', out)
         self.assertIn(f'icmp timeout: {timeout_icmp}sec', out)
 
+        # Add a second inside and a second outside interface
+        self.cli_set(interfaces_path + ['loopback', 'vpplo11'])
+        self.cli_set(interfaces_path + ['loopback', 'vpplo12'])
+        self.cli_set(interfaces_path + ['loopback', 'vpplo13'])
+        self.cli_set(base_cgnat + ['interface', 'inside', 'vpplo11'])
+        self.cli_set(base_cgnat + ['interface', 'outside', 'vpplo13'])
+        self.cli_commit()
+
+        _, out = rc_cmd('sudo vppctl show det44 interfaces')
+        self.assertIn('loop11 in', out)
+        self.assertIn('loop13 out', out)
+        self.assertIn(f'{iface_inside} in', out)
+        self.assertIn(f'{iface_out} out', out)
+        # header + 2 inside + 2 outside
+        self.assertEqual(len(out.split('\n')), 5)
+
+        # Mark an interface directly in VPP, it must survive CGNAT commits
+        rc_cmd('sudo vppctl set interface det44 inside loop12')
+
+        # Remove the second inside and outside interfaces from CGNAT
+        self.cli_delete(base_cgnat + ['interface', 'inside', 'vpplo11'])
+        self.cli_delete(base_cgnat + ['interface', 'outside', 'vpplo13'])
+        self.cli_commit()
+
+        _, out = rc_cmd('sudo vppctl show det44 interfaces')
+        self.assertNotIn('loop11', out)
+        self.assertNotIn('loop13', out)
+        self.assertIn('loop12 in', out)
+        self.assertIn(f'{iface_inside} in', out)
+        self.assertIn(f'{iface_out} out', out)
+        # header + 2 inside + outside
+        self.assertEqual(len(out.split('\n')), 4)
+
+        # The remaining outside interface keeps the pool route
+        _, out = rc_cmd(f'sudo vppctl show ip fib {outside_prefix}')
+        pool_address = outside_prefix.split('/')[0]
+        self.assertIn(f'dpo-receive: {pool_address} on {iface_out}', out)
+
+        # Add and delete a second rule with the same pool,
+        # the remaining rule keeps the pool route
+        self.cli_set(base_cgnat + ['rule', '200', 'inside-prefix', '100.65.0.0/24'])
+        self.cli_set(base_cgnat + ['rule', '200', 'outside-prefix', outside_prefix])
+        self.cli_commit()
+
+        self.cli_delete(base_cgnat + ['rule', '200'])
+        self.cli_commit()
+
+        _, out = rc_cmd(f'sudo vppctl show ip fib {outside_prefix}')
+        self.assertIn(f'dpo-receive: {pool_address} on {iface_out}', out)
+
     def test_13_2_vpp_cgnat_bond_with_vifs(self):
         base_cgnat = base_path + ['nat', 'cgnat']
         base_bond = interfaces_path + ['bonding']

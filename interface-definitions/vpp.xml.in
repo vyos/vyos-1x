@@ -569,6 +569,8 @@
     <node name="nat">
       <properties>
         <help>Network Address Translation (NAT) settings</help>
+        <!-- own priority, so that adding or deleting NAT does not restart VPP -->
+        <priority>329</priority>
       </properties>
       <children>
         <node name="cgnat" owner="${vyos_conf_scripts_dir}/vpp_nat_cgnat.py">
