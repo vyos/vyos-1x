@@ -14,6 +14,7 @@
 
 import os
 import re
+from glob import glob
 from sys import exit
 
 from vyos.base import Warning
@@ -28,7 +29,8 @@ from vyos import airbag
 
 airbag.enable()
 
-config_file = r'/run/ddclient/ddclient.conf'
+run_dir = r'/run/ddclient'
+config_file = os.path.join(run_dir, 'ddclient.conf')
 systemd_override = r'/run/systemd/system/ddclient.service.d/override.conf'
 
 # Protocols that require zone
@@ -109,6 +111,10 @@ dyndns_dualstack_servers = [
 ]
 
 
+def nsupdate_key_file(service):
+    return os.path.join(run_dir, f'{service}.key')
+
+
 def get_config(config=None):
     if config:
         conf = config
@@ -180,7 +186,7 @@ def verify(dyndns):
                     f'"url" along with "skip" {error_msg_req} with protocol "{config["protocol"]}"'
                 )
 
-        # RFC2136 uses 'key' instead of 'password'
+        # RFC2136 (nsupdate) uses 'tsig-key' instead of 'password'
         if config['protocol'] != 'nsupdate' and 'password' not in config:
             raise ConfigError(f'"password" {error_msg_req}')
 
@@ -190,11 +196,26 @@ def verify(dyndns):
                 raise ConfigError(
                     f'"password" {error_msg_uns} with protocol "{config["protocol"]}"'
                 )
-            for field in ['server', 'key']:
-                if field not in config:
-                    raise ConfigError(
-                        f'"{field}" {error_msg_req} with protocol "{config["protocol"]}"'
-                    )
+            if 'server' not in config:
+                raise ConfigError(
+                    f'"server" {error_msg_req} with protocol "{config["protocol"]}"'
+                )
+            if 'tsig_key' not in config or len(config['tsig_key']) != 1:
+                raise ConfigError(
+                    f'Exactly one "tsig-key" {error_msg_req} with protocol '
+                    f'"{config["protocol"]}"'
+                )
+            tsig_key_name, tsig_key_config = next(iter(config['tsig_key'].items()))
+            if 'secret' not in tsig_key_config:
+                raise ConfigError(
+                    f'"tsig-key {tsig_key_name} secret" {error_msg_req} with '
+                    f'protocol "{config["protocol"]}"'
+                )
+
+        elif 'tsig_key' in config:
+            raise ConfigError(
+                f'"tsig-key" {error_msg_uns} with protocol "{config["protocol"]}"'
+            )
 
         if config['protocol'] in zone_necessary and 'zone' not in config:
             raise ConfigError(
@@ -250,11 +271,28 @@ def generate(dyndns):
         return None
 
     # Adjust protocol specific keys
+    active_key_files = set()
     for name in dyndns['name']:
         # nsupdate (RFC2136) uses:
-        # - 'password' in ddclient.conf instead of 'key' in vyos conf
+        # - 'password' in ddclient.conf which is generated from 'tsig-key' in
+        #   vyos conf, and is stored in an ephemeral file in /run/ddclient
         if dyndns['name'][name]['protocol'] == 'nsupdate':
-            dyndns['name'][name]['password'] = dyndns['name'][name].pop('key')
+            tsig_key_name, tsig_key_config = next(
+                iter(dyndns['name'][name].pop('tsig_key').items())
+            )
+            key_file = nsupdate_key_file(name)
+            render(
+                key_file,
+                'dns-dynamic/tsig.key.j2',
+                {
+                    'key_name': tsig_key_name,
+                    'algorithm': tsig_key_config['algorithm'],
+                    'secret': tsig_key_config['secret'],
+                },
+                permission=0o600,
+            )
+            active_key_files.add(key_file)
+            dyndns['name'][name]['password'] = key_file
 
         # porkbun uses:
         # - 'root-domain' in ddclient.conf instead of 'zone' in vyos conf
@@ -269,6 +307,11 @@ def generate(dyndns):
         # Gandi API key is deprecated, enforce using personal access token
         if dyndns['name'][name]['protocol'] == 'gandi':
             dyndns['name'][name]['use_personal_access_token'] = 'yes'
+
+    # Remove any stale TSIG key files that are no longer necessary
+    for key_file in glob(os.path.join(run_dir, '*.key')):
+        if key_file not in active_key_files:
+            os.unlink(key_file)
 
     render(config_file, 'dns-dynamic/ddclient.conf.j2', dyndns, permission=0o600)
     render(systemd_override, 'dns-dynamic/override.conf.j2', dyndns)
@@ -285,6 +328,9 @@ def apply(dyndns):
         call(f'systemctl stop {systemd_service}')
         if os.path.exists(config_file):
             os.unlink(config_file)
+        # Remove any ephemeral TSIG key files generated for nsupdate services
+        for key_file in glob(os.path.join(run_dir, '*.key')):
+            os.unlink(key_file)
     else:
         call(f'systemctl reload-or-restart {systemd_service}')
 
