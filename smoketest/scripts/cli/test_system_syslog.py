@@ -656,6 +656,7 @@ class TestRSYSLOGService(VyOSUnitTestSHIM.TestCase):
         self.assertIn(f'Address="{source_address}"', config)
 
         # Cleanup DNS, VRF and dummy interface configuration
+        self.cli_delete(remote_base)
         self.cli_delete(['system', 'name-server', dns_server_address])
         self.cli_delete(['service', 'dns', 'forwarding'])
         self.cli_delete(['system', 'static-host-mapping', 'host-name', fqdn])
@@ -710,6 +711,7 @@ class TestRSYSLOGService(VyOSUnitTestSHIM.TestCase):
         self.assertIn(f'Device="{vrf}"', config)
 
         # Cleanup DNS, VRF and dummy interface configuration
+        self.cli_delete(remote_base)
         self.cli_delete(['system', 'name-server', dns_server_address])
         self.cli_delete(['service', 'dns', 'forwarding'])
         self.cli_delete(['system', 'static-host-mapping', 'host-name', fqdn])

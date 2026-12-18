@@ -1179,6 +1179,7 @@
                         <path>vrf name</path>
                         <list>default</list>
                       </completionHelp>
+                      <dependency kind="vrf" alert="warning"/>
                     </properties>
                   </leafNode>
                   #include <include/policy/tag.xml.i>

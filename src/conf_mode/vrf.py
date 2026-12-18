@@ -27,8 +27,6 @@ from vyos.frrender import get_frrender_dict
 from vyos.ifconfig import Interface
 from vyos.template import render
 from vyos.utils.dict import dict_search
-from vyos.utils.dict import dict_set_nested
-from vyos.utils.dict import dict_search_recursive
 from vyos.utils.network import get_vrf_tableid
 from vyos.utils.network import get_vrf_members
 from vyos.utils.network import interface_exists
@@ -129,33 +127,6 @@ def nft_vrf_nat_anchor(enable: bool) -> None:
         # table is the normal case and must not raise
         cmdl(['nft', 'delete', 'table'] + table, expect=[0, 1])
 
-def vrf_interfaces(c, match):
-    matched = []
-    old_level = c.get_level()
-    c.set_level(['interfaces'])
-    section = c.get_config_dict([], get_first_key=True)
-    for type in section:
-        interfaces = section[type]
-        for name in interfaces:
-            interface = interfaces[name]
-            if 'vrf' in interface:
-                v = interface.get('vrf', '')
-                if v == match:
-                    matched.append(name)
-
-    c.set_level(old_level)
-    return matched
-
-def vrf_routing(c, match):
-    matched = []
-    old_level = c.get_level()
-    c.set_level(['protocols', 'vrf'])
-    if match in c.list_nodes([]):
-        matched.append(match)
-
-    c.set_level(old_level)
-    return matched
-
 def get_config(config=None):
     if config:
         conf = config
@@ -166,33 +137,11 @@ def get_config(config=None):
     vrf = conf.get_config_dict(base, key_mangling=('-', '_'),
                                no_tag_node_value_mangle=True, get_first_key=True)
 
-    # Policy based routing supports referencing VRFs in it's rules - we need to
-    # prevent VRF deletion if VRF is used in a PBR rule
-    for policy_type in ['local-route', 'local-route6', 'route', 'route6']:
-        tmp = conf.get_config_dict(['policy', policy_type],
-                                    key_mangling=('-', '_'),
-                                    no_tag_node_value_mangle=True,
-                                    get_first_key=True)
-        if tmp:
-            policy_type = policy_type.replace('-', '_')
-            dict_set_nested(f'policy.{policy_type}', tmp, vrf)
-
-    # determine which VRF has been removed
-    for name in node_changed(conf, base + ['name']):
-        if 'vrf_remove' not in vrf:
-            vrf.update({'vrf_remove' : {}})
-
-        vrf['vrf_remove'][name] = {}
-        # get VRF bound interfaces
-        interfaces = vrf_interfaces(conf, name)
-        if interfaces: vrf['vrf_remove'][name]['interface'] = interfaces
-        # get VRF bound routing instances
-        routes = vrf_routing(conf, name)
-        if routes: vrf['vrf_remove'][name]['route'] = routes
-        # get VRF bound policy routes
-        if 'policy' in vrf:
-            for key, _ in dict_search_recursive(vrf['policy'], 'vrf'):
-                if key == name: vrf['vrf_remove'][name]['policy'] = {}
+    # References to a removed VRF are refused by the commit's reverse
+    # dependency check, driven by the XML dependency annotations
+    removed = node_changed(conf, base + ['name'])
+    if removed:
+        vrf['vrf_remove'] = removed
 
     if 'name' in vrf:
         vrf['conntrack'] = conntrack_required(conf)
@@ -203,17 +152,6 @@ def get_config(config=None):
     return vrf
 
 def verify(vrf):
-    # ensure VRF is not assigned to any interface
-    if 'vrf_remove' in vrf:
-        for name, config in vrf['vrf_remove'].items():
-            err = f'Cannot remove VRF "{name}",'
-            if 'interface' in config:
-                raise ConfigError(f'{err} it still has member interfaces!')
-            if 'route' in config:
-                raise ConfigError(f'{err} it still has static routes installed!')
-            if 'policy' in config:
-                raise ConfigError(f'{err} it still has policy routes!')
-
     if 'name' in vrf:
         reserved_names = ['add', 'all', 'broadcast', 'default', 'delete', 'dev',
                           'down', 'get', 'inet', 'link', 'mtu', 'type', 'up', 'vrf']

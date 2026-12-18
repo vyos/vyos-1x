@@ -35,6 +35,7 @@
           <list>default</list>
         </completionHelp>
         <multi/>
+        <dependency kind="vrf" alert="error"/>
       </properties>
     </leafNode>
   </children>
