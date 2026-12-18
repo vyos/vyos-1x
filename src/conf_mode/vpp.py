@@ -24,6 +24,7 @@ from vyos.base import Warning
 from vyos.config import Config, config_dict_merge
 from vyos.configdep import set_dependents
 from vyos.configdep import call_dependents
+from vyos.configdep import clear_dependents
 from vyos.defaults import vpp_failure_handler_marker
 from vyos.configdict import node_changed, is_member, is_node_changed
 from vyos.configverify import verify_interface_exists
@@ -418,6 +419,7 @@ def get_config(config=None):
                 ['service', 'monitoring', 'prometheus', 'vpp-exporter']
             ),
             'remove': {},
+            'conf': conf,
         }
 
     config = conf.get_config_dict(
@@ -644,6 +646,8 @@ def get_config(config=None):
     if changed_pppoe_ifaces:
         set_dependents('pppoe_server', conf)
     config['changed_pppoe_ifaces'] = changed_pppoe_ifaces
+    # To apply 'interfaces ethernet' again if VPP is stopped
+    config['conf'] = conf
 
     return config
 
@@ -874,7 +878,7 @@ def _start_failure_handler(config) -> bool:
     if not boot_configuration_complete():
         return False
     # VPP is added by this commit
-    if 'effective' not in config:
+    if 'effective' not in config and 'remove' not in config:
         return False
     # The handler's own commit failed; starting it again would loop
     if failure_handler_marker.exists():
@@ -911,6 +915,7 @@ def _record_failure(config, reason: str) -> None:
     if (
         boot_configuration_complete()
         and 'effective' not in config
+        and 'remove' not in config
         and not failure_handler_marker.exists()
     ):
         vpp_status.clear_failure('vpp')
@@ -918,22 +923,102 @@ def _record_failure(config, reason: str) -> None:
     vpp_status.set_failure('vpp', reason, at_boot=not boot_configuration_complete())
 
 
+def _reapply_ethernet(config) -> None:
+    """Apply 'interfaces ethernet' again to the NICs returned to the kernel,
+    which come back without their configuration
+
+    Args:
+        config (dict): VPP configuration of this commit
+    """
+    conf = config['conf']
+    if 'remove' in config:
+        ifaces = [iface['iface_name'] for iface in config['removed_ifaces']]
+    else:
+        ifaces = config['settings']['interface']
+    # Drop the dependents not run yet (NAT, ACL, interfaces vpp...): they
+    # need VPP, which is stopped
+    clear_dependents(conf)
+    for iface in ifaces:
+        if not conf.exists(['interfaces', 'ethernet', iface]):
+            continue
+        # The NIC may not come back to the kernel; its verify() would then
+        # stop the dependents of the other NICs
+        if not interface_exists(iface):
+            vpp_log.warning(
+                f'{iface} does not exist, its configuration is not restored'
+            )
+            continue
+        set_dependents('ethernet', conf, iface)
+    try:
+        call_dependents()
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        # The commit error must keep the reason VPP was stopped
+        vpp_log.warning(f'Cannot apply interfaces ethernet again: {e}')
+
+
+def _roll_back(config, reason: str) -> None:
+    """Record a failed apply or removal, stop VPP, return its NICs to the
+    kernel and have the failure handler apply the previous VPP configuration
+    if it can
+
+    Args:
+        config (dict): VPP configuration of this commit
+        reason (str): e.g. 'eth1: failed to create LCP pair: <error>'
+
+    Raises:
+        ConfigError: always
+    """
+    _record_failure(config, reason)
+    if 'remove' in config:
+        # The removal has stopped VPP and returned the NICs already
+        restart = _start_failure_handler(config)
+    else:
+        call(f'systemctl stop {service_name}.service')
+        # The clean stop above does not trigger OnFailure= of vpp.service,
+        # which covers crashes and start failures outside a commit.
+        # Requested before the interfaces are restored, so that an error
+        # there cannot prevent it
+        restart = _start_failure_handler(config)
+        ifaces = config['settings']['interface']
+        if restart:
+            # NICs new in this commit go back to the kernel without their
+            # 'interfaces ethernet' configuration. Save their names, so
+            # the failure handler applies it again (see get_config())
+            effective_ifaces = config['effective']['settings']['interface']
+            try:
+                with JSONStorage('vpp_conf') as persist_config:
+                    persist_config.write(
+                        'restore_ethernet',
+                        [iface for iface in ifaces if iface not in effective_ifaces],
+                    )
+            except Exception as storage_error:  # pylint: disable=broad-exception-caught
+                vpp_log.warning(f'Cannot store interfaces to restore: {storage_error}')
+        for iface, iface_config in ifaces.items():
+            initialize_interface(
+                iface, iface_config['driver'], config['persist_config'][iface]
+            )
+
+    if restart:
+        raise ConfigError(
+            f'An error occurred: {reason}. '
+            'VPP service will be restarted with the previous configuration'
+        )
+    # No failure handler will apply 'interfaces ethernet' to the NICs again
+    # (see get_config()), so do it here. At boot it runs after VPP anyway
+    if boot_configuration_complete():
+        _reapply_ethernet(config)
+    raise ConfigError(f'An error occurred: {reason}. VPP service stopped')
+
+
 def apply(config):
     # modrpobe modules
     modules = ('vfio_iommu_type1', 'vfio_pci', 'vfio_pci_core', 'vfio')
     # VPP is set up by this commit, not removed
     configured = False
-    # The setup further down records its own failures; these are the
-    # steps before it, e.g. a driver override that fails
+    # Steps before the setup further down, e.g. a driver override that fails
     step = 'remove VPP'
     try:
-        # Open persistent config
-        # It is required for operations with interfaces
         if not config or 'remove' in config:
-            # Cleanup persistent config
-            with JSONStorage('vpp_conf') as persist_config:
-                persist_config.delete()
-            # And stop the service
             call(f'systemctl stop {service_name}.service')
             # Unlod modules (modprobe -r)
             for module in modules:
@@ -1015,7 +1100,13 @@ def apply(config):
                 del config['persist_config'][iface['iface_name']]
                 vpp_status.clear_failure(iface['iface_name'])
     except Exception as e:
-        _record_failure(config, f'failed to {step}: {vpp_status.unwrap_error(e)}')
+        reason = f'failed to {step}: {vpp_status.unwrap_error(e)}'
+        # VPP can run this commit's settings already, a NIC can be left
+        # half-moved to a DPDK driver, or VPP is removed but kept in the
+        # configuration
+        if config:
+            _roll_back(config, reason)
+        _record_failure(config, reason)
         raise
 
     if 'settings' in config and 'interface' in config.get('settings'):
@@ -1141,46 +1232,7 @@ def apply(config):
         except Exception as e:  # pylint: disable=broad-exception-caught
             where = f'{failed_iface}: ' if failed_iface else ''
             reason = f'{where}failed to {step}: {vpp_status.unwrap_error(e)}'
-            _record_failure(config, reason)
-
-            # if cannot connect to VPP or an error occurred then
-            # we need to stop vpp service and initialize interfaces
-            call(f'systemctl stop {service_name}.service')
-            # The clean stop above does not trigger OnFailure= of vpp.service,
-            # which covers crashes and start failures outside a commit.
-            # Requested before the interfaces are restored, so that an error
-            # there cannot prevent it
-            restart = _start_failure_handler(config)
-            if restart:
-                # NICs new in this commit go back to the kernel without their
-                # 'interfaces ethernet' configuration. Save their names, so
-                # the failure handler applies it again (see get_config())
-                effective_ifaces = config['effective']['settings']['interface']
-                try:
-                    with JSONStorage('vpp_conf') as persist_config:
-                        persist_config.write(
-                            'restore_ethernet',
-                            [
-                                iface
-                                for iface in config['settings']['interface']
-                                if iface not in effective_ifaces
-                            ],
-                        )
-                except Exception as storage_error:  # pylint: disable=broad-exception-caught
-                    vpp_log.warning(
-                        f'Cannot store interfaces to restore: {storage_error}'
-                    )
-            for iface, iface_config in config['settings']['interface'].items():
-                initialize_interface(
-                    iface, iface_config['driver'], config['persist_config'][iface]
-                )
-
-            if restart:
-                raise ConfigError(
-                    f'An error occurred: {reason}. '
-                    'VPP service will be restarted with the previous configuration'
-                )
-            raise ConfigError(f'An error occurred: {reason}. VPP service stopped')
+            _roll_back(config, reason)
 
         configured = True
 
@@ -1193,15 +1245,19 @@ def apply(config):
     try:
         if boot_configuration_complete():
             call_dependents()
-    except ConfigError as e:
-        if configured:
-            # VPP runs; the reason stays on record until a commit succeeds
-            reason = vpp_status.unwrap_error(e)
-            vpp_log.error(f'VPP configuration failed: {reason}')
-            vpp_status.set_failure('vpp', reason)
+    # Not only ConfigError: a dependent can fail with any exception
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        # The commit fails, so VPP must not keep its settings. The dependents
+        # after the failed one were not applied either
+        if configured or 'remove' in config:
+            _roll_back(config, vpp_status.unwrap_error(e))
         raise
     if configured:
         vpp_status.clear_failure('vpp')
+    # Only now: the failure handler needs the NIC data if the removal fails
+    if 'remove' in config:
+        with JSONStorage('vpp_conf') as persist_config:
+            persist_config.delete()
 
 
 if __name__ == '__main__':
