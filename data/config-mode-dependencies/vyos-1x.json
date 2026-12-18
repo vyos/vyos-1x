@@ -36,6 +36,7 @@
     },
     "interfaces_macsec": {
         "firewall": ["firewall"],
+        "mpls": ["protocols_mpls"],
         "static_arp": ["protocols_static_arp"]
     },
     "interfaces_openvpn": {
