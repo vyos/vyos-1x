@@ -15,6 +15,7 @@
 
 import os
 
+from collections import Counter
 from contextlib import contextmanager
 from syslog import syslog
 
@@ -28,12 +29,12 @@ def vti_updown_db_exists():
     return os.path.exists(VTI_WANT_UP_IFLIST)
 
 @contextmanager
-def _vti_updown_db_lock():
+def _vti_updown_db_lock(timeout=0):
     """Serialise access to the VTI up/down DB across the concurrent updown-hook
     invocations (one per VTI) that strongSwan fires during a coordinated rekey,
     which would otherwise lost-update the shared state file."""
     lock = Lock(VTI_UPDOWN_LOCK_NAME)
-    lock.acquire()  # timeout=0 -> block until acquired
+    lock.acquire(timeout)  # timeout=0 -> block until acquired
     try:
         yield
     finally:
@@ -80,6 +81,18 @@ def remove_vti_updown_db():
             db.commit(lambda _: None)
         os.unlink(VTI_WANT_UP_IFLIST)
 
+
+def reset_vti_updown_db():
+    """Drops the connection entries. Only call while strongSwan is not running."""
+    with _vti_updown_db_lock(timeout=10):
+        if not vti_updown_db_exists():
+            return
+        with open(VTI_WANT_UP_IFLIST, 'r+') as f:
+            db = VTIUpDownDB(f)
+            if db.removeAllConnections():
+                db.commit(lambda _: None)
+
+
 class VTIUpDownDB:
     # The VTI Up-Down DB is a text-based database of space-separated "ifspecs".
     #
@@ -91,6 +104,9 @@ class VTIUpDownDB:
     # connection format: <interface name>:<connection name>:<protocol>
     # indicates the named interface wants to be up due to an established
     # connection <connection name> using the <protocol> protocol.
+    # A connection entry is repeated for each "up" event not yet matched by a
+    # "down", as several CHILD_SAs of a connection can exist at once (e.g.
+    # during make-before-break reauthentication).
     #
     # The configuration tree and ipsec daemon connection up-down hook
     # modify this file as needed and use it to determine when a
@@ -99,7 +115,7 @@ class VTIUpDownDB:
 
     def __init__(self, f):
         self._fileHandle = f
-        self._ifspecs = set([entry.strip() for entry in f.read().split(" ") if entry and not entry.isspace()])
+        self._ifspecs = Counter(f.read().split())
         self._ifsUp = set()
         self._ifsDown = set()
 
@@ -113,11 +129,12 @@ class VTIUpDownDB:
         If only an interface name is specified, creates a persistent entry
         for the given interface.
         """
-        ifspec = f"{interface}:{connection}:{protocol}" if (connection is not None and protocol is not None) else interface
-        if ifspec not in self._ifspecs:
-            self._ifspecs.add(ifspec)
-            self._ifsUp.add(interface)
-            self._ifsDown.discard(interface)
+        if connection is not None and protocol is not None:
+            self._ifspecs[f'{interface}:{connection}:{protocol}'] += 1
+        else:
+            self._ifspecs[interface] = 1
+        self._ifsUp.add(interface)
+        self._ifsDown.discard(interface)
 
     def remove(self, interface, connection = None, protocol = None):
         """
@@ -127,15 +144,15 @@ class VTIUpDownDB:
         """
         ifspec = f"{interface}:{connection}:{protocol}" if (connection is not None and protocol is not None) else interface
         if ifspec in self._ifspecs:
-            self._ifspecs.remove(ifspec)
-            interface_remains = False
-            for ifspec in self._ifspecs:
-                if ifspec.split(':')[0] == interface:
-                    interface_remains = True
+            self._ifspecs[ifspec] -= 1
+            if self._ifspecs[ifspec] <= 0 or ':' not in ifspec:
+                del self._ifspecs[ifspec]
+            self._bringDownIfUnwanted(interface)
 
-            if not interface_remains:
-                self._ifsDown.add(interface)
-                self._ifsUp.discard(interface)
+    def _bringDownIfUnwanted(self, interface):
+        if not self.wantsInterfaceUp(interface):
+            self._ifsDown.add(interface)
+            self._ifsUp.discard(interface)
 
     def wantsInterfaceUp(self, interface):
         """ Returns whether the DB contains at least one entry referencing the given interface """
@@ -146,13 +163,27 @@ class VTIUpDownDB:
         return False
 
     def removeAllOtherInterfaces(self, interface_list):
-        """ Removes all interfaces not included in the given list from the DB """
-        updated_ifspecs = set([ifspec for ifspec in self._ifspecs if ifspec.split(':')[0] in interface_list])
-        removed_ifspecs = self._ifspecs - updated_ifspecs
-        self._ifspecs = updated_ifspecs
+        """Removes all interfaces not included in the given list from the DB"""
+        removed_ifspecs = [
+            ifspec
+            for ifspec in self._ifspecs
+            if ifspec.split(':')[0] not in interface_list
+        ]
+        for ifspec in removed_ifspecs:
+            del self._ifspecs[ifspec]
         interfaces_to_bring_down = [ifspec.split(':')[0] for ifspec in removed_ifspecs]
         self._ifsDown.update(interfaces_to_bring_down)
         self._ifsUp.difference_update(interfaces_to_bring_down)
+
+    def removeAllConnections(self):
+        """Removes all connection entries, keeping the persistent ones.
+        Returns whether any entry was removed."""
+        removed_ifspecs = [ifspec for ifspec in self._ifspecs if ':' in ifspec]
+        for ifspec in removed_ifspecs:
+            del self._ifspecs[ifspec]
+        for interface in {ifspec.split(':')[0] for ifspec in removed_ifspecs}:
+            self._bringDownIfUnwanted(interface)
+        return bool(removed_ifspecs)
 
     def setPersistentInterfaces(self, interface_list):
         """ Updates the set of persistently up interfaces to match the given list """
@@ -181,7 +212,7 @@ class VTIUpDownDB:
         from vyos.utils.network import get_interface_config
 
         self._fileHandle.seek(0)
-        self._fileHandle.write(' '.join(self._ifspecs))
+        self._fileHandle.write(' '.join(self._ifspecs.elements()))
         self._fileHandle.truncate()
 
         for interface in self._ifsDown:
