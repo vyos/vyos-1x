@@ -1125,6 +1125,9 @@ def kea_shared_network_json(shared_networks):
                 if 'ping_check' in subnet_config:
                     subnet_ping_check = True
 
+                if 'static_mapping' in subnet_config:
+                    network['reservations-in-subnet'] = True
+
                 network['subnet4'].append(kea_parse_subnet(subnet, subnet_config))
 
         if 'ping_check' in config or subnet_ping_check:
