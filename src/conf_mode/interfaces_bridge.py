@@ -23,6 +23,7 @@ from vyos.configdict import is_source_interface
 from vyos.configdict import has_vlan_subinterface_configured
 from vyos.configverify import verify_dhcpv6
 from vyos.configverify import verify_mirror_redirect
+from vyos.configverify import verify_vlan_qos_config
 from vyos.configverify import verify_vrf
 from vyos.configverify import verify_mtu_ipv6
 from vyos.ifconfig import BridgeIf
@@ -155,6 +156,7 @@ def verify(bridge):
     verify_vrf(bridge)
     verify_mtu_ipv6(bridge)
     verify_mirror_redirect(bridge)
+    verify_vlan_qos_config(bridge)
 
     ifname = bridge['ifname']
 
