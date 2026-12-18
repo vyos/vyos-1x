@@ -507,6 +507,25 @@ Proceed ?"""
 
         os.umask(mask)
 
+    @staticmethod
+    def _skip_vpp_restore() -> bool:
+        """Whether to leave a commit of the VPP failure handler out of the
+        archive: while a commit-confirm is pending, it would make the
+        unconfirmed change part of revision 0.
+
+        Not if another commit was archived after the handler started: that
+        revision can be without the 'vpp' section the handler adds back.
+        """
+        if not is_systemd_service_active(f'{timer_name}.timer'):
+            return False
+        # Has another commit been archived since the handler started?
+        try:
+            handler_start = os.stat(vpp_failure_handler_marker).st_mtime_ns
+            last_archived = os.stat(commit_log_file).st_mtime_ns
+        except FileNotFoundError:
+            return True
+        return last_archived <= handler_start
+
     def commit_revision(self):
         """Update commit log and rotate archived config.boot.
 
@@ -514,8 +533,8 @@ Proceed ?"""
         ['commit-archive', 'commit-revisions'] is configured.
         """
 
-        is_timer_active = is_systemd_service_active(f'{timer_name}.timer')
-        if Path(vpp_failure_handler_marker).exists() and is_timer_active:
+        # Skip only the handler's own commits, not those of other users
+        if os.getenv('IN_VPP_FAILURE_HANDLER', '') and self._skip_vpp_restore():
             return
 
         if os.getenv('IN_COMMIT_CONFIRM', ''):
