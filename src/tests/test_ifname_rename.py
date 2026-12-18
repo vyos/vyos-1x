@@ -186,6 +186,46 @@ class TestRenameInConfig(unittest.TestCase):
         self.assertEqual(self._value('system', 'login', 'user', 'eth1',
                                      'full-name'), 'eth1')
 
+    def test_comments_are_kept(self):
+        config = ConfigTree('interfaces {\n'
+                            '    bonding bond0 {\n'
+                            '        member {\n'
+                            '            /* uplinks */\n'
+                            '            interface "eth1"\n'
+                            '            interface "eth2"\n'
+                            '        }\n'
+                            '    }\n'
+                            '    /* the uplink */\n'
+                            '    ethernet eth1 {\n'
+                            '    }\n'
+                            '    ethernet eth2 {\n'
+                            '    }\n'
+                            '    pseudo-ethernet peth0 {\n'
+                            '        /* parent */\n'
+                            '        source-interface "eth1"\n'
+                            '    }\n'
+                            '}\n')
+        rename(config, {'eth1': 'eth2', 'eth2': 'eth1'})
+        self.assertEqual(config.return_values(
+            ['interfaces', 'bonding', 'bond0', 'member', 'interface']),
+            ['eth2', 'eth1'])
+        text = config.to_string()
+        for comment in ('uplinks', 'the uplink', 'parent'):
+            with self.subTest(comment=comment):
+                self.assertIn(f'/* {comment} */', text)
+        self.assertNotIn('vyos-rename-', text)
+        self.assertIn('/* parent */\n        source-interface "eth2"', text)
+
+    def test_a_value_taken_in_the_same_list_is_reported(self):
+        config = ConfigTree('interfaces {\n    bonding bond0 {\n'
+                            '        member {\n'
+                            '            interface "eth1"\n'
+                            '            interface "eth23"\n'
+                            '        }\n    }\n}\n')
+        _, conflicts = rename(config, {'eth1': 'eth23'})
+        self.assertEqual(conflicts, ["interfaces bonding bond0 member "
+                                     "interface eth1: 'eth23' exists already"])
+
     def test_without_templates_only_the_interface_moves(self):
         changes, _ = rename_in_config(self.config, {'eth1': 'eth23'},
                                       '/nonexistent')
@@ -263,7 +303,9 @@ class TestBootRescan(unittest.TestCase):
         for target, value in (('vyos.ifconfig.ifname_store.lock_path',
                                d / 'lock'),
                               ('vyos.ifconfig.ifname_rename.TEMPLATES',
-                               TEMPLATES)):
+                               TEMPLATES),
+                              (f'{self.rescan.__name__}.boot_config',
+                               str(self.config_path))):
             patcher = mock.patch(target, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -367,6 +409,32 @@ class TestBootRescan(unittest.TestCase):
         stores, _ = self._run(interrupted)
         self.assertEqual(stores[-1]['pending'], {'eth1': 'eth2'})
 
+    def test_a_rename_the_record_does_not_hold_is_carried_out(self):
+        store = self.booted({'eth1': 'eth2', 'eth2': 'eth1'})
+        stores, _ = self._run(store)
+        interrupted = stores[0]
+        # renamed by this boot after the record was written
+        interrupted['interfaces']['eth23'] = 'ID_PATH=eth23'
+        interrupted['pending']['eth3'] = 'eth23'
+        interrupted['renamed']['eth3'] = 'eth23'
+        stores, config = self._run(interrupted)
+        # the swap stays, the new one is done
+        self.assertEqual(self._address(config, 'eth2'), '192.0.2.1/24')
+        self.assertTrue(config.exists(['interfaces', 'ethernet', 'eth23']))
+        self.assertFalse(config.exists(['interfaces', 'ethernet', 'eth3']))
+        self.assertNotIn('pending', stores[-1])
+
+    def test_another_boot_file_is_left_alone(self):
+        other = self.config_path.parent / 'other.boot'
+        other.write_text(CONFIG)
+        store = self.booted({'eth1': 'eth23'})
+        with mock.patch.object(self.rescan, 'load_store',
+                               return_value=copy.deepcopy(store)), \
+             mock.patch.object(self.rescan, 'save_store') as save:
+            self.rescan.interface_rescan(str(other), str(self.sys_class_net))
+        self.assertEqual(other.read_text(), CONFIG)
+        save.assert_not_called()
+
     def test_a_reference_in_the_way_is_logged(self):
         # 'protocols ospf interface eth11' exists already
         _, config = self._run(self.booted({'eth1': 'eth11'}))
@@ -419,9 +487,8 @@ class TestRenameCommand(unittest.TestCase):
              mock.patch(P + 'sync_link_files') as sync, \
              mock.patch(P + 'discover_devices', return_value=[]), \
              mock.patch('vyos.ifconfig.ifname_rename.TEMPLATES', TEMPLATES), \
-             mock.patch('vyos.utils.io.ask_yes_no', return_value=answer), \
-             mock.patch.object(self.cmd, 'saved_config',
-                               return_value=ConfigTree(config)), \
+             mock.patch.object(self.cmd, 'confirmed', return_value=answer), \
+             mock.patch.object(self.cmd, 'saved_config', return_value=config), \
              contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = self.cmd.rename_interface(old, new, assume_yes=False)
         self.save, self.sync = save, sync
@@ -451,6 +518,59 @@ class TestRenameCommand(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn('run the command again', out)
         self.save.assert_not_called()
+
+    def test_a_vlan_name_too_long_is_refused(self):
+        config = ('interfaces {\n    ethernet eth1 {\n'
+                  '        vif-s 4094 {\n            vif-c 4094 {\n'
+                  '            }\n        }\n    }\n}\n')
+        rc, out = self._run('eth1', 'eth9999999', [self.store], config)
+        self.assertEqual(rc, 1)
+        self.assertIn("'eth9999999.4094.4094' would be longer", out)
+        rc, out = self._run('eth1', 'eth99', [self.store, self.store],
+                            config)
+        self.assertEqual(rc, 0, out)
+        # no VLAN, no limit beyond the name itself
+        rc, out = self._run('eth1', 'eth9999999', [self.store, self.store])
+        self.assertEqual(rc, 0, out)
+
+    def test_a_record_the_configuration_holds_is_settled_first(self):
+        # the boot renamed eth1 to eth23 and the configuration with it, but
+        # was cut short before clearing the record
+        from vyos.ifconfig.ifname_store import config_digest
+        config = CONFIG.replace('ethernet eth1 {', 'ethernet eth23 {')
+        store = {**self.store,
+                 'interfaces': {'eth23': 'ID_PATH=a', 'eth2': 'ID_PATH=b'},
+                 'pending': {'eth1': 'eth23'}, 'renamed': {'eth1': 'eth23'},
+                 'renamed_config': {'digest': config_digest(config),
+                                    'applied': {'eth1': 'eth23'}}}
+        rc, out = self._run('eth23', 'eth24', [store, store], config)
+        self.assertEqual(rc, 0, out)
+        saved = self.save.call_args.args[0]
+        self.assertEqual(saved['pending'], {'eth23': 'eth24'})
+        self.assertNotIn('renamed', saved)
+
+    def test_a_link_file_failure_keeps_the_rename(self):
+        P = 'vyos.ifconfig.ifname_store.'
+        with mock.patch(P + 'sync_link_files', side_effect=OSError('ro')):
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch(P + 'load_store',
+                            side_effect=[self.store, self.store]), \
+                 mock.patch(P + 'save_store', return_value=True), \
+                 mock.patch(P + 'discover_devices', return_value=[]), \
+                 mock.patch('vyos.ifconfig.ifname_rename.TEMPLATES',
+                            TEMPLATES), \
+                 mock.patch.object(self.cmd, 'saved_config',
+                                   return_value=CONFIG), \
+                 contextlib.redirect_stdout(out), \
+                 contextlib.redirect_stderr(err):
+                rc = self.cmd.rename_interface('eth1', 'eth23', True)
+        self.assertEqual(rc, 0)
+        self.assertIn('the next boot rewrites them', err.getvalue())
+
+    def test_no_answer_is_no(self):
+        with mock.patch('builtins.input', side_effect=EOFError), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(self.cmd.confirmed())
 
     def test_declined(self):
         rc, _ = self._run('eth1', 'eth23', [self.store], answer=False)

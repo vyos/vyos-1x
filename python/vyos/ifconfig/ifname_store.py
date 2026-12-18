@@ -191,7 +191,7 @@ def recorded_mac(ifname: str) -> str:
     here, and the map has it under the new one.
     """
     store = load_store()
-    name = waiting_renames(store).get(ifname, ifname)
+    name = running_names(store).get(ifname, ifname)
     return store.get('hardware', {}).get(name, '')
 
 
@@ -359,6 +359,15 @@ def load_store(path: Path = None) -> dict:
                     'digest': record['digest'],
                     'applied': {o: n for o, n in record['applied'].items()
                                 if renamed.get(o) == n}}
+
+    # renamed back after the boot renamed them: {running name: name}
+    returning = data.get('returning')
+    if isinstance(returning, dict):
+        returning = {run: name for run, name in returning.items()
+                     if isinstance(run, str) and isinstance(name, str)
+                     and run != name and name in interfaces}
+        if returning:
+            store['returning'] = returning
     return store
 
 
@@ -368,6 +377,32 @@ def waiting_renames(store: dict) -> dict:
     renamed = store.get('renamed', {})
     return {o: n for o, n in store.get('pending', {}).items()
             if o not in renamed}
+
+
+def running_names(store: dict) -> dict:
+    """{running name: name in the map} for every interface the running
+    system knows by another name until the next boot"""
+    return {**waiting_renames(store), **store.get('returning', {})}
+
+
+def config_digest(text: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def clear_renames(store: dict, applied: dict) -> dict:
+    """A copy of the store once the configuration follows these renames"""
+    store = dict(store)
+    for field in ('pending', 'renamed'):
+        left = {o: n for o, n in store.get(field, {}).items()
+                if o not in applied}
+        if left:
+            store[field] = left
+        else:
+            store.pop(field, None)
+    store.pop('renamed_config', None)
+    return store
 
 
 @contextmanager
@@ -427,6 +462,14 @@ def rename(store: dict, old: str, new: str) -> dict:
                     f"'{cur}' is still waiting for its configuration under "
                     f"'{cfg}' to follow - remove the configuration in the way "
                     f"and reboot, or rename '{cur}' back to '{cfg}'")
+    # renamed back, so the running name is still the other one
+    returning = store.get('returning', {})
+    if returning.get(new) != old:
+        for run, name in returning.items():
+            if {old, new} & {run, name}:
+                raise RenameError(
+                    f"'{run}' gets its name '{name}' back on the next boot "
+                    f"- reboot first, or rename '{name}' to '{run}' again")
 
     def swapped(name):
         if name == old:
@@ -453,9 +496,27 @@ def rename(store: dict, old: str, new: str) -> dict:
     pending = {cfg: cur for cfg, cur in pending.items() if cfg != cur}
     if pending:
         new_store['pending'] = pending
-    renamed = {o: n for o, n in renamed.items() if pending.get(o) == n}
-    if renamed:
-        new_store['renamed'] = renamed
+    kept = {o: n for o, n in renamed.items() if pending.get(o) == n}
+
+    # a renamed interface renamed back keeps its running name until the
+    # next boot, and renaming it once more takes it back to where it was
+    back = {cur: swapped(cur) for cfg, cur in renamed.items()
+            if cfg not in kept and swapped(cur) != cur}
+    for run, name in returning.items():
+        if swapped(name) == run:
+            kept[name] = run
+        else:
+            back[run] = swapped(name)
+    if back:
+        new_store['returning'] = back
+    if kept:
+        new_store['renamed'] = kept
+        record = store.get('renamed_config')
+        if record:
+            new_store['renamed_config'] = {
+                'digest': record['digest'],
+                'applied': {o: n for o, n in record['applied'].items()
+                            if kept.get(o) == n}}
 
     return new_store
 
@@ -608,6 +669,7 @@ def resolve(devices: list, store: dict, adopt: bool = True) -> tuple:
     # a name renamed away is still the configuration's - and, until the next
     # boot, the running system's - for the port it was taken from
     reserved |= set(store.get('pending', {}))
+    reserved |= set(store.get('returning', {}))
     remaining = list(devices)
     # what the last pass recorded: names already missing then, and names
     # whose NIC was a Hyper-V one
@@ -747,6 +809,10 @@ def resolve(devices: list, store: dict, adopt: bool = True) -> tuple:
         for field in ('renamed', 'renamed_config'):
             if field in store:
                 new_store[field] = store[field]
+    returning = {run: name for run, name in store.get('returning', {}).items()
+                 if name in new_interfaces}
+    if returning:
+        new_store['returning'] = returning
 
     return plan, new_store, report
 
@@ -794,16 +860,20 @@ def render_link(name: str, key: str, driver: str = '') -> str:
     )
 
 
-def _pinned_driver(path: Path, key: str) -> str:
-    """The driver an existing file already pins for this key, if any"""
-    try:
-        body = path.read_text()
-    except OSError:
-        return ''
-    if f'Property={key}\n' not in body:
-        return ''
-    m = re.search(r'^Driver=(\S+)$', body, re.M)
-    return m.group(1) if m else ''
+def _pinned_drivers(link_dir: Path) -> dict:
+    """{key: driver} the generated files pin - whatever name they carry, as
+    a rename moves the key to another file"""
+    pinned = {}
+    for path in link_dir.glob(f'{LINK_PREFIX}*.link'):
+        try:
+            body = path.read_text()
+        except OSError:
+            continue
+        key = re.search(r'^Property=(.+)$', body, re.M)
+        driver = re.search(r'^Driver=(\S+)$', body, re.M)
+        if key and driver:
+            pinned[key.group(1)] = driver.group(1)
+    return pinned
 
 
 def sync_link_files(store: dict, link_dir: Path = None, devices: list = None,
@@ -828,7 +898,8 @@ def sync_link_files(store: dict, link_dir: Path = None, devices: list = None,
         if key and is_hyperv_nic(device):
             drivers[key] = _HYPERV_DRIVER
 
-    running = ({new: old for old, new in waiting_renames(store).items()}
+    pinned = _pinned_drivers(link_dir)
+    running = ({new: old for old, new in running_names(store).items()}
                if hold_pending else {})
 
     written = {}
@@ -839,7 +910,7 @@ def sync_link_files(store: dict, link_dir: Path = None, devices: list = None,
         # whichever of them udev saw next
         if key and not name.startswith('wlan'):
             path = link_dir / f'{LINK_PREFIX}{name}.link'
-            driver = drivers.get(key) or _pinned_driver(path, key)
+            driver = drivers.get(key) or pinned.get(key, '')
             written[path] = render_link(name, key, driver)
 
     for path, body in written.items():

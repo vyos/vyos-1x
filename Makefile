@@ -112,7 +112,7 @@ clean:
 	$(MAKE) -C src/ocaml clean
 
 .PHONY: test
-test: generate-configd-include-json
+test: generate-configd-include-json interface_definitions
 	set -e; python3 -m compileall -q -x '/vmware-tools/scripts/' .
 	PYTHONPATH=python/ python3 -m nose2 -v
 

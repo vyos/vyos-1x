@@ -34,6 +34,7 @@ from vyos.ifconfig.ifname_store import device_matches
 from vyos.ifconfig.ifname_store import discover_devices
 from vyos.ifconfig.ifname_store import load_store
 from vyos.ifconfig.ifname_store import resolve
+from vyos.ifconfig.ifname_store import running_names
 from vyos.ifconfig.ifname_store import save_store
 from vyos.ifconfig.ifname_store import store_lock
 from vyos.ifconfig.ifname_store import sync_link_files
@@ -138,7 +139,7 @@ def hold_pending_renames(plan: dict, store: dict) -> tuple:
     configuration still uses the old name until the next boot renames it,
     so renaming the interface now would leave it unconfigured.
     """
-    pending = set(waiting_renames(store).values())
+    pending = set(running_names(store).values())
     allowed = {old: new for old, new in plan.items() if new not in pending}
     held = {old: new for old, new in plan.items() if new in pending}
     return allowed, held
@@ -176,11 +177,14 @@ def rename_interface(old: str, new: str) -> bool:
     return True
 
 
-def safe_bulk_rename(plan: dict) -> dict:
+def safe_bulk_rename(plan: dict, stranded: dict = None) -> dict:
     """Stage every interface under a scratch name derived from its ifindex
     before assigning the final ones, so the batch cannot collide on a
     permutation or a cycle. Only new hardware and an operator's rename reach
     this - udev has already named everything else the store knows.
+
+    stranded collects {old: scratch name} for what is left under the
+    scratch name.
     """
     if not plan:
         return {}
@@ -189,7 +193,7 @@ def safe_bulk_rename(plan: dict) -> dict:
     scratch = {}
     for old, target in plan.items():
         tmp = f'vyeth{get_ifindex(old)}'
-        if rename_interface(old, tmp):
+        if old == tmp or rename_interface(old, tmp):
             scratch[tmp] = (old, target)
             applied[old] = target
 
@@ -199,9 +203,48 @@ def safe_bulk_rename(plan: dict) -> dict:
         else:
             # still under the scratch name - do not report it as renamed
             del applied[old]
+            if stranded is not None:
+                stranded[old] = tmp
             run(f'ip link set dev {tmp} up')
 
     return applied
+
+
+def rename_groups(plan: dict, store: dict) -> list:
+    """The operator's renames in the plan, grouped by the names they share -
+    a swap is one group, and only whole"""
+    pending = set(waiting_renames(store).values())
+    groups = []
+    for old, target in plan.items():
+        if target not in pending:
+            continue
+        group = {old: target}
+        for other in [g for g in groups
+                      if {old, target} & (set(g) | set(g.values()))]:
+            group.update(other)
+            groups.remove(other)
+        groups.append(group)
+    return groups
+
+
+def undo_partial_renames(plan: dict, store: dict, applied: dict,
+                         stranded: dict):
+    """Put a group back under the names it had if any of it failed: a swap
+    half done would give one port's configuration to the other."""
+    for group in rename_groups(plan, store):
+        if all(old in applied for old in group):
+            continue
+        undo = {}
+        for old, target in group.items():
+            if old in applied:
+                undo[target] = old
+                del applied[old]
+            elif old in stranded:
+                undo[stranded[old]] = old
+        logger.error(f'renaming {sorted(group)} failed - they keep their '
+                     'names, the rename is retried on the next boot')
+        if undo and safe_bulk_rename(undo) != undo:
+            logger.error(f'could not restore the names of {sorted(group)}')
 
 
 def write_status(store: dict, devices: list, applied: dict, report: dict,
@@ -339,9 +382,13 @@ def naming_pass(hotplug: bool, devices: list):
             'and the running system disagree until the next boot'
         )
     refused.update(held)
-    applied = safe_bulk_rename(plan)
+    stranded = {}
+    applied = safe_bulk_rename(plan, stranded)
     if not hotplug:
+        undo_partial_renames(plan, store, applied, stranded)
         mark_renamed(store, report, targets, applied)
+        # renamed back before this boot: it has its name now
+        store.pop('returning', None)
 
     persisted = save_store(store)
     if persisted:

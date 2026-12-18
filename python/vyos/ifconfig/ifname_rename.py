@@ -119,10 +119,21 @@ def rename_in_config(config, renames: dict, templates: str = None) -> tuple:
         mapped = [_mapped(v, renames) for v in values]
         if mapped == values or not schema.takes_interface(path):
             continue
-        config.set(path, value=mapped[0], replace=True)
-        for value in mapped[1:]:
-            config.set(path, value=value, replace=False)
         where = ' '.join(path)
+        if len(set(mapped)) != len(mapped):
+            conflicts += [f"{where} {old}: '{new}' exists already"
+                          for old, new in zip(values, mapped)
+                          if old != new and new in values]
+            continue
+        # replacing the value would drop the node's comment, so the node is
+        # never left empty: scratch values stand in while the old ones go
+        for value in mapped:
+            config.set(path, value=f'{_SCRATCH}{value}', replace=False)
+        for value in values:
+            config.delete_value(path, value)
+        for value in mapped:
+            config.set(path, value=value, replace=False)
+            config.delete_value(path, f'{_SCRATCH}{value}')
         changes += [f'{where} {old} -> {new}'
                     for old, new in zip(values, mapped) if old != new]
 

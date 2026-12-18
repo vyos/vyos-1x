@@ -32,7 +32,9 @@ link_dir = '/etc/systemd/network'
 
 def read_json(path):
     rc, out = rc_cmd(f'sudo cat {path}')
-    return json.loads(out) if rc == 0 else {}
+    if rc != 0:
+        raise OSError(f'could not read {path}: {out}')
+    return json.loads(out)
 
 
 class EthernetRenameTest(VyOSUnitTestSHIM.TestCase):
@@ -58,9 +60,11 @@ class EthernetRenameTest(VyOSUnitTestSHIM.TestCase):
         self.ifname = present[-1]
         self.other = present[-2] if len(present) > 1 else None
         self.keys = names
-        self.new = next(f'eth{i}' for i in range(90, 1000)
-                        if f'eth{i}' not in names
-                        and not interface_exists(f'eth{i}'))
+        self.new = next((f'eth{i}' for i in range(90, 1000)
+                         if f'eth{i}' not in names
+                         and not interface_exists(f'eth{i}')), None)
+        if not self.new:
+            self.skipTest('no free ethernet name to rename to')
 
         # down, so only the rename itself can keep a naming pass off it
         self.base = ['interfaces', 'ethernet', self.ifname]
@@ -102,8 +106,8 @@ class EthernetRenameTest(VyOSUnitTestSHIM.TestCase):
         return out
 
     def test_a_hotplug_pass_leaves_a_renamed_port_alone(self):
-        out = self._rename(self.ifname, self.new)
         self.addCleanup(self._undo, self.new, self.ifname)
+        out = self._rename(self.ifname, self.new)
         self.assertIn('on the next boot', out)
         self.assertEqual(read_json(store_file).get('pending'),
                          {self.ifname: self.new})
@@ -123,8 +127,8 @@ class EthernetRenameTest(VyOSUnitTestSHIM.TestCase):
         self.assert_link_names_running()
 
     def test_renaming_back_cancels(self):
-        self._rename(self.ifname, self.new)
         self.addCleanup(self._undo, self.new, self.ifname)
+        self._rename(self.ifname, self.new)
         out = self._rename(self.new, self.ifname)
         self.assertIn('is cancelled', out)
         self.assertNotIn('pending', read_json(store_file))
@@ -134,8 +138,8 @@ class EthernetRenameTest(VyOSUnitTestSHIM.TestCase):
         if not self.other:
             self.skipTest('a swap takes two ethernet interfaces')
         a, b = self.other, self.ifname
-        out = self._rename(a, b)
         self.addCleanup(self._undo, b, a)
+        out = self._rename(a, b)
         self.assertIn('swap names', out)
         self.assertEqual(read_json(store_file).get('pending'),
                          {a: b, b: a})

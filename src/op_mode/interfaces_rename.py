@@ -43,17 +43,43 @@ def list_names():
 
 
 def saved_config():
-    from vyos.configtree import ConfigTree
-
     try:
         with open(boot_config) as f:
-            return ConfigTree(f.read())
-    except (OSError, ValueError):
+            return f.read()
+    except OSError:
         return None
+
+
+def too_long(config, renames: dict) -> list:
+    """VLAN interfaces whose name would outgrow the kernel's 15 characters"""
+    found = []
+    for cfg, cur in sorted(renames.items()):
+        base = ['interfaces', 'ethernet', cfg]
+        names = [f'{cur}.{vif}' for vif in
+                 config.list_nodes(base + ['vif'], path_must_exist=False)]
+        for svif in config.list_nodes(base + ['vif-s'], path_must_exist=False):
+            names.append(f'{cur}.{svif}')
+            names += [f'{cur}.{svif}.{cvif}' for cvif in config.list_nodes(
+                base + ['vif-s', svif, 'vif-c'], path_must_exist=False)]
+        found += [n for n in names if len(n) > 15]
+    return found
+
+
+def confirmed() -> bool:
+    """Asked once - no answer is no"""
+    try:
+        print('Rename the interface? [y/N] ', end='', flush=True)
+        return input().strip().lower() in ('y', 'yes')
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
 
 
 def describe(store: dict, old: str, new: str) -> tuple:
     """What the rename does, and whether it takes a reboot"""
+    if store.get('returning', {}).get(new) == old:
+        return (f"'{new}' keeps its name, its configuration under '{old}' "
+                'still waits to follow it.', False)
     if store.get('pending', {}).get(new) == old:
         if store.get('renamed', {}).get(new) == old:
             # the boot renamed the interface already, the configuration
@@ -67,26 +93,42 @@ def describe(store: dict, old: str, new: str) -> tuple:
 
 
 def rename_interface(old: str, new: str, assume_yes: bool) -> int:
+    from vyos.configtree import ConfigTree
     from vyos.ifconfig.ifname_rename import blocked_renames
     from vyos.ifconfig.ifname_rename import rename_in_config
     from vyos.ifconfig.ifname_store import RenameError
+    from vyos.ifconfig.ifname_store import clear_renames
+    from vyos.ifconfig.ifname_store import config_digest
     from vyos.ifconfig.ifname_store import discover_devices
     from vyos.ifconfig.ifname_store import load_store
     from vyos.ifconfig.ifname_store import rename
     from vyos.ifconfig.ifname_store import save_store
     from vyos.ifconfig.ifname_store import store_lock
     from vyos.ifconfig.ifname_store import sync_link_files
-    from vyos.utils.io import ask_yes_no
 
     store = load_store()
+    text = saved_config()
+    config = None
+    if text is not None:
+        try:
+            config = ConfigTree(text)
+        except ValueError:
+            pass
+
+    # a boot cut short may have carried renames into the configuration
+    # without clearing them: what it recorded holds while the file does
+    current = store
+    record = store.get('renamed_config')
+    if record and text is not None and record['digest'] == config_digest(text):
+        current = clear_renames(store, record['applied'])
+
     try:
-        new_store = rename(store, old, new)
+        new_store = rename(current, old, new)
     except RenameError as e:
         print(f'Error: {e}', file=sys.stderr)
         return 1
 
     pending = new_store.get('pending', {})
-    config = saved_config()
     changes, conflicts = [], []
     if config is not None:
         blocked = blocked_renames(config, pending)
@@ -96,12 +138,18 @@ def rename_interface(old: str, new: str, assume_yes: bool) -> int:
                       f"another interface, '{cfg}' can not take that name",
                       file=sys.stderr)
             return 1
+        long_names = too_long(config, pending)
+        for name in long_names:
+            print(f"Error: '{name}' would be longer than 15 characters",
+                  file=sys.stderr)
+        if long_names:
+            return 1
         changes, conflicts = rename_in_config(config, pending)
     else:
         print(f'Warning: could not read {boot_config} - its interface names '
               'are renamed at the next boot all the same')
 
-    summary, reboot = describe(store, old, new)
+    summary, reboot = describe(current, old, new)
     print(summary)
     if changes:
         print('\nThe next boot changes the saved configuration to match:')
@@ -115,7 +163,7 @@ def rename_interface(old: str, new: str, assume_yes: bool) -> int:
         print('\nUnsaved configuration changes are lost on reboot - save '
               'them first to keep them.')
 
-    if not assume_yes and not ask_yes_no('Rename the interface?'):
+    if not assume_yes and not confirmed():
         print('Interface was not renamed.')
         return 1
 
@@ -131,8 +179,13 @@ def rename_interface(old: str, new: str, assume_yes: bool) -> int:
                   'rename can not be stored', file=sys.stderr)
             return 1
         # the running system keeps its names until the boot renames them
-        sync_link_files(new_store, devices=discover_devices(),
-                        hold_pending=True)
+        try:
+            sync_link_files(new_store, devices=discover_devices(),
+                            hold_pending=True)
+        except OSError as e:
+            print(f'Warning: the rename is stored, but the .link files could '
+                  f'not be updated ({e}) - the next boot rewrites them',
+                  file=sys.stderr)
 
     if reboot:
         print('Reboot for the new name to take effect.')

@@ -428,6 +428,62 @@ class TestPendingRename(unittest.TestCase):
         self.assertEqual(allowed, {'eth8': 'eth23'})
         self.assertEqual(held, {})
 
+    def test_a_rename_back_is_held_until_the_boot(self):
+        store = {**self.store, 'pending': {},
+                 'interfaces': {'eth1': 'ID_PATH=pci-0000:00:13.0'},
+                 'returning': {'eth23': 'eth1'}}
+        allowed, held = resolver.hold_pending_renames({'eth23': 'eth1'}, store)
+        self.assertEqual((allowed, held), ({}, {'eth23': 'eth1'}))
+
+    def _bulk(self, plan, store, fail):
+        """Renames the plan with the final renames in fail failing, then
+        whatever the boot rolls back. Returns (applied, interface names)."""
+        names = {old: old for old in plan}
+        commands = []
+
+        def fake_run(command, *_a, **_kw):
+            commands.append(command)
+            parts = command.split()
+            if parts[-2] != 'name':
+                return 0
+            old, new = parts[4], parts[-1]
+            if (old, new) in fail:
+                fail.discard((old, new))
+                return 1
+            for hw, name in names.items():
+                if name == old:
+                    names[hw] = new
+            return 0
+
+        def ifindex(name):
+            # stays with the port whatever it is called
+            return next(hw for hw, n in names.items() if n == name)
+
+        with mock.patch.object(resolver, 'run', side_effect=fake_run), \
+             mock.patch.object(resolver, 'get_ifindex', side_effect=ifindex):
+            stranded = {}
+            applied = resolver.safe_bulk_rename(plan, stranded)
+            resolver.undo_partial_renames(plan, store, applied, stranded)
+        return applied, names
+
+    def test_a_swap_half_done_is_rolled_back(self):
+        store = {'interfaces': {}, 'hardware': {},
+                 'pending': {'eth1': 'eth2', 'eth2': 'eth1'}}
+        plan = {'eth1': 'eth2', 'eth2': 'eth1', 'eth5': 'eth6'}
+        applied, names = self._bulk(plan, store, {('vyetheth1', 'eth2')})
+        # each port is back under its own name, the unrelated one is done
+        self.assertEqual(names, {'eth1': 'eth1', 'eth2': 'eth2',
+                                 'eth5': 'eth6'})
+        self.assertEqual(applied, {'eth5': 'eth6'})
+
+    def test_a_whole_swap_is_kept(self):
+        store = {'interfaces': {}, 'hardware': {},
+                 'pending': {'eth1': 'eth2', 'eth2': 'eth1'}}
+        applied, names = self._bulk({'eth1': 'eth2', 'eth2': 'eth1'}, store,
+                                    set())
+        self.assertEqual(names, {'eth1': 'eth2', 'eth2': 'eth1'})
+        self.assertEqual(applied, {'eth1': 'eth2', 'eth2': 'eth1'})
+
     def _marked(self, pending, report, plan, applied, renamed=None):
         store = {'interfaces': {}, 'hardware': {}, 'pending': pending}
         if renamed:

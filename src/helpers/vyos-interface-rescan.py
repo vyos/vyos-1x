@@ -30,6 +30,8 @@ from vyos.configtree import ConfigTree
 from vyos.defaults import directories
 from vyos.ifconfig.ifname_rename import blocked_renames
 from vyos.ifconfig.ifname_rename import rename_in_config
+from vyos.ifconfig.ifname_store import clear_renames
+from vyos.ifconfig.ifname_store import config_digest
 from vyos.ifconfig.ifname_store import load_store
 from vyos.ifconfig.ifname_store import save_store
 from vyos.ifconfig.ifname_store import store_lock
@@ -40,6 +42,9 @@ debug = False
 vyos_log_dir = directories['log']
 log_file = os.path.splitext(os.path.basename(__file__))[0]
 vyos_log_file = os.path.join(vyos_log_dir, log_file)
+
+# what the boot loads unless told otherwise
+boot_config = os.path.join(directories['config'], 'config.boot')
 
 logger = logging.getLogger(__name__)
 handler = logging.FileHandler(vyos_log_file, mode='a')
@@ -64,12 +69,6 @@ def get_wireless_physical_device(intf: str, sys_class_net: str) -> str:
             os.readlink(f'{sys_class_net}/{intf}/phy80211'))
     except OSError:
         return ''
-
-
-def config_digest(text: str) -> str:
-    import hashlib
-
-    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def write_config(path: Path, text: str):
@@ -107,16 +106,19 @@ def apply_renames(store: dict, config: ConfigTree, text: str) -> tuple:
     is not among them: it stays on record and is retried every boot.
 
     A configuration this already renamed, on a boot cut short before the
-    record was cleared, is left alone - renaming a swap again undoes it.
+    record was cleared, is not renamed again - renaming a swap again undoes
+    it. Only what the record does not hold is carried out.
     """
     renamed = store.get('renamed', {})
-    if not renamed:
-        return False, {}
+    done = {}
     record = store.get('renamed_config')
     if record and record['digest'] == config_digest(text):
         logger.info('The interface renames were carried into the '
                     'configuration already')
-        return False, record['applied']
+        done = dict(record['applied'])
+        renamed = {o: n for o, n in renamed.items() if o not in done}
+    if not renamed:
+        return False, done
 
     blocked = blocked_renames(config, renamed)
     changes, conflicts = rename_in_config(config, renamed)
@@ -130,7 +132,7 @@ def apply_renames(store: dict, config: ConfigTree, text: str) -> tuple:
                      'interface. Remove one of them and reboot, or rename '
                      f"'{new}' back to '{old}'")
     applied = {o: n for o, n in renamed.items() if o not in blocked}
-    return bool(changes), applied
+    return bool(changes), {**done, **applied}
 
 
 def interface_rescan(config_path: str, sys_class_net: str = '/sys/class/net'):
@@ -138,6 +140,14 @@ def interface_rescan(config_path: str, sys_class_net: str = '/sys/class/net'):
     config_path = Path(config_path)
     with store_lock():
         store = load_store()
+        # a configuration chosen at boot is not the one renames are
+        # recorded for: it is left as it is, and so is the record
+        if 'renamed' in store and (config_path.resolve() !=
+                                   Path(boot_config).resolve()):
+            logger.warning(f'{config_path} is not {boot_config}, the '
+                           'interface renames are not carried into it')
+            store = {k: v for k, v in store.items()
+                     if k not in ('renamed', 'renamed_config')}
 
         try:
             text = config_path.read_text()
@@ -199,12 +209,7 @@ def interface_rescan(config_path: str, sys_class_net: str = '/sys/class/net'):
                 exit(1)
 
         if 'renamed' in store:
-            for field in ('pending', 'renamed'):
-                store[field] = {o: n for o, n in store[field].items()
-                                if o not in applied}
-                if not store[field]:
-                    store.pop(field)
-            store.pop('renamed_config', None)
+            store = clear_renames(store, applied)
             if not save_store(store):
                 logger.error('could not clear the interface renames')
 

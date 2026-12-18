@@ -46,6 +46,7 @@ from vyos.ifconfig.ifname_store import recorded_mac
 from vyos.ifconfig.ifname_store import rename
 from vyos.ifconfig.ifname_store import render_link
 from vyos.ifconfig.ifname_store import resolve
+from vyos.ifconfig.ifname_store import running_names
 from vyos.ifconfig.ifname_store import sync_link_files
 from vyos.ifconfig.ifname_store import save_store
 
@@ -479,6 +480,17 @@ class TestHyperV(unittest.TestCase):
         sync_link_files(store, link_dir=tmp, devices=devices)
         sync_link_files(store, link_dir=tmp, devices=devices[:3])
         self.assertIn('Driver=hv_netvsc', (tmp / '10-vyos-eth3.link').read_text())
+
+    def test_a_renamed_absent_nic_keeps_its_driver_pin(self):
+        devices = self.nics()
+        _, store, _ = resolve(devices, empty_store())
+        tmp = self.link_dir()
+        sync_link_files(store, link_dir=tmp, devices=devices)
+        store = rename(store, 'eth3', 'eth23')
+        sync_link_files(store, link_dir=tmp, devices=devices[:3])
+        self.assertFalse((tmp / '10-vyos-eth3.link').exists())
+        self.assertIn('Driver=hv_netvsc',
+                      (tmp / '10-vyos-eth23.link').read_text())
 
 
 class TestReplacedHardware(unittest.TestCase):
@@ -1418,11 +1430,48 @@ class TestRename(unittest.TestCase):
         self.assertEqual(rename(s, 'eth2', 'eth24')['renamed'],
                          {'eth1': 'eth23'})
 
-    def test_the_boot_record_is_not_carried_by_a_new_rename(self):
+    def test_the_boot_record_outlives_an_unrelated_rename(self):
         s = {**rename(self.store, 'eth1', 'eth23'),
              'renamed': {'eth1': 'eth23'},
-             'renamed_config': {'digest': 'x', 'applied': {}}}
-        self.assertNotIn('renamed_config', rename(s, 'eth2', 'eth24'))
+             'renamed_config': {'digest': 'x', 'applied': {'eth1': 'eth23'}}}
+        self.assertEqual(rename(s, 'eth2', 'eth24')['renamed_config'],
+                         s['renamed_config'])
+        # ... but not the pair it was about
+        self.assertNotIn('renamed_config', rename(s, 'eth23', 'eth1'))
+
+    def test_renamed_back_keeps_the_running_name_until_the_boot(self):
+        s = {**rename(self.store, 'eth1', 'eth23'),
+             'renamed': {'eth1': 'eth23'}}
+        back = rename(s, 'eth23', 'eth1')
+        self.assertEqual(back['returning'], {'eth23': 'eth1'})
+        self.assertEqual(running_names(back), {'eth23': 'eth1'})
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'map.json'
+            path.write_text(json.dumps(back))
+            self.assertEqual(load_store(path)['returning'], {'eth23': 'eth1'})
+        # its running name is not handed to new hardware meanwhile
+        self.assertIn('eth23', resolve([], back)[1].get('returning', {}))
+        # the boot knows it by its running name
+        with tempfile.TemporaryDirectory() as d:
+            sync_link_files(back, Path(d), hold_pending=True)
+            self.assertIn('Name=eth23\n',
+                          (Path(d) / '10-vyos-eth23.link').read_text())
+        for old, new in (('eth1', 'eth5'), ('eth2', 'eth23')):
+            with self.subTest(old=old, new=new):
+                with self.assertRaisesRegex(RenameError, 'reboot first'):
+                    rename(back, old, new)
+        # and going forward again is where it was
+        again = rename(back, 'eth1', 'eth23')
+        self.assertEqual(again['pending'], {'eth1': 'eth23'})
+        self.assertEqual(again['renamed'], {'eth1': 'eth23'})
+        self.assertNotIn('returning', again)
+
+    def test_a_swap_renamed_back_keeps_both_running_names(self):
+        s = {**rename(self.store, 'eth1', 'eth2'),
+             'renamed': {'eth1': 'eth2', 'eth2': 'eth1'}}
+        back = rename(s, 'eth2', 'eth1')
+        self.assertEqual(back['returning'], {'eth1': 'eth2', 'eth2': 'eth1'})
+        self.assertNotIn('pending', back)
 
     def test_the_boot_record_survives_a_load_and_a_pass(self):
         s = {**rename(self.store, 'eth1', 'eth23'),
