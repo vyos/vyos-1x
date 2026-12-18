@@ -13,16 +13,20 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import os
+import subprocess
 
 from sys import exit
 from glob import glob
 
+from vyos import dns_filtering
 from vyos.config import Config
+from vyos.configdiff import get_config_diff
 from vyos.hostsd_client import Client as hostsd_client
+from vyos.hostsd_client import VyOSHostsdError
 from vyos.template import render
 from vyos.template import bracketize_ipv6
+from vyos.utils.boot import boot_configuration_complete
 from vyos.utils.network import interface_exists
-from vyos.utils.process import call
 from vyos.utils.permission import chown
 from vyos import ConfigError
 from vyos import airbag
@@ -54,6 +58,19 @@ def get_config(config=None):
 
     dns['config_file'] = pdns_rec_config_file
     dns['config_dir'] = os.path.dirname(pdns_rec_config_file)
+    try:
+        dns['filtering_config'] = dns_filtering.normalize_filtering(dns.get('filtering', {}))
+    except dns_filtering.FilteringError as error:
+        raise ConfigError(str(error)) from error
+
+    diff = get_config_diff(conf)
+    changed_children = set(diff.node_changed_children(base))
+    # _apply_resolver also reads system name-server (DHCP interface tags), so
+    # the filtering-only shortcut must not hide a change there.
+    dns['filtering_only'] = (
+        changed_children == {'filtering'}
+        and not diff.is_node_changed(['system', 'name-server'])
+    )
 
     # some additions to the default dictionary
     if 'system' in dns:
@@ -280,14 +297,16 @@ def verify(dns):
 
 
 def generate(dns):
-    # bail out early - looks like removal from running config
-    if not dns:
+    # Publish files under apply's barrier, not between configd's two calls.
+    return None
+
+
+def _generate_config(dns):
+    if not dns or dns['filtering_only']:
         return None
 
+    dns_filtering.ensure_include()
     render(pdns_rec_systemd_override, 'dns-forwarding/override.conf.j2', dns)
-
-    render(pdns_rec_config_file, 'dns-forwarding/recursor.conf.j2', dns,
-           user=pdns_rec_user_group, group=pdns_rec_user_group)
 
     render(pdns_rec_config_file, 'dns-forwarding/recursor.conf.j2', dns,
            user=pdns_rec_user_group, group=pdns_rec_user_group)
@@ -312,89 +331,163 @@ def generate(dns):
 
     return None
 
-def apply(dns):
+def _systemctl(*args, timeout=30, optional=False):
+    try:
+        subprocess.run(['systemctl', *args], check=True, timeout=timeout)
+        return True
+    except (OSError, subprocess.SubprocessError) as error:
+        message = f'DNS forwarding: systemctl {" ".join(args)} did not complete successfully'
+        if not optional:
+            raise ConfigError(message) from error
+        print(f'Warning: {message}')
+        return False
+
+
+def _apply_filtering(filtering, verify_loaded=False):
+    try:
+        dns_filtering.reconcile(
+            filtering,
+            configure=True,
+            reload_config=not verify_loaded,
+            verify_loaded=verify_loaded,
+        )
+    except (OSError, dns_filtering.FilteringError) as error:
+        if any(filtering.values()) and not boot_configuration_complete():
+            print(f'Warning: DNS filtering verification deferred during boot: {error}')
+            dns_filtering.defer_boot_verification(filtering)
+        else:
+            raise ConfigError(str(error)) from error
+
+
+def _apply(dns):
     systemd_service = 'pdns-recursor.service'
-    # Reload systemd manager configuration
-    call('systemctl daemon-reload')
+    invalid_desired = False
+    hostsd_reload = None
+    try:
+        previous = dns_filtering._read_desired()
+    except dns_filtering.FilteringError as error:
+        print(f'Warning: DNS filtering state is unreadable; repairing it from configuration: {error}')
+        previous = None
+        invalid_desired = True
 
     if not dns:
         # DNS forwarding is removed in the commit
-        call(f'systemctl stop {systemd_service}')
+        _systemctl('stop', systemd_service)
+        if previous is not None or invalid_desired:
+            dns_filtering.reconcile(dns_filtering.normalize_filtering({}),
+                                    reload_config=False, configure=True)
 
         if os.path.isfile(pdns_rec_config_file):
             os.unlink(pdns_rec_config_file)
 
         for zone_filename in glob(f'{pdns_rec_run_dir}/zone.*.conf'):
             os.unlink(zone_filename)
+        return
+
+    filtering = dns['filtering_config']
+    if dns['filtering_only']:
+        _apply_filtering(filtering)
     else:
-        ### first apply vyos-hostsd config
-        hc = hostsd_client()
+        _systemctl('daemon-reload')
+        hostsd_reload = _apply_resolver(dns)
+        manage_filtering = any(filtering.values()) or previous is not None or invalid_desired
+        with dns_filtering.recursor_reload_lock(timeout=30):
+            starting = not dns_filtering.resolver_is_running()
+            if starting and manage_filtering:
+                with dns_filtering.boot_policy(filtering):
+                    _systemctl('reload-or-restart', systemd_service, timeout=120)
+            else:
+                _systemctl('reload-or-restart', systemd_service, timeout=120)
+        if manage_filtering:
+            try:
+                _apply_filtering(filtering, verify_loaded=starting or filtering == previous)
+            except (ConfigError, OSError) as error:
+                if starting:
+                    _restore_startup_policy(error)
+                raise
+        if hostsd_reload is not None:
+            client, reloads, reload_instance = hostsd_reload
+            client.acknowledge_recursor_reload(reloads, reload_instance)
 
-        # add static nameservers to hostsd so they can be joined with other
-        # sources
-        hc.delete_name_servers([hostsd_tag])
-        if 'name_server' in dns:
-            # 'name_server' is of the form
-            # {'192.0.2.1': {'port': 53}, '2001:db8::1': {'port': 853}, ...}
-            # canonicalize them as ['192.0.2.1:53', '[2001:db8::1]:853', ...]
-            nslist = [(lambda h, p: f"{bracketize_ipv6(h)}:{p['port']}")(h, p)
-                      for (h, p) in dns['name_server'].items()]
-            hc.add_name_servers({hostsd_tag: nslist})
 
-        # delete all nameserver tags
-        hc.delete_name_server_tags_recursor(hc.get_name_server_tags_recursor())
+def _restore_startup_policy(error):
+    # Recursor started with the staged include; put the journaled policy back.
+    try:
+        dns_filtering.restore_journaled_policy()
+    except (OSError, ValueError, dns_filtering.FilteringError) as restore_error:
+        raise ConfigError(f'{error}; previous DNS filtering policy could not be '
+                          f'restored: {restore_error}') from restore_error
 
-        ## add nameserver tags - the order determines the nameserver order!
-        # our own tag (static)
-        hc.add_name_server_tags_recursor([hostsd_tag])
 
-        if 'system' in dns:
-            hc.add_name_server_tags_recursor(['system'])
-        else:
-            hc.delete_name_server_tags_recursor(['system'])
+def _apply_resolver(dns):
+    hc = hostsd_client()
+    hc.delete_name_servers([hostsd_tag])
+    if 'name_server' in dns:
+        nameservers = [
+            f"{bracketize_ipv6(host)}:{settings['port']}"
+            for host, settings in dns['name_server'].items()
+        ]
+        hc.add_name_servers({hostsd_tag: nameservers})
 
-        # add dhcp nameserver tags for configured interfaces
-        if 'system_name_server' in dns:
-            for interface in dns['system_name_server']:
-                # system_name_server key contains both IP addresses and interface
-                # names (DHCP) to use DNS servers. We need to check if the
-                # value is an interface name - only if this is the case, add the
-                # interface based DNS forwarder.
-                if interface_exists(interface):
-                    hc.add_name_server_tags_recursor(['dhcp-' + interface,
-                                                      'dhcpv6-' + interface ])
+    # Tag order determines nameserver precedence.
+    hc.delete_name_server_tags_recursor(hc.get_name_server_tags_recursor())
+    hc.add_name_server_tags_recursor([hostsd_tag])
+    if 'system' in dns:
+        hc.add_name_server_tags_recursor(['system'])
+    else:
+        hc.delete_name_server_tags_recursor(['system'])
 
-        # add dhcp interfaces
-        if 'dhcp' in dns:
-            for interface in dns['dhcp']:
-                if interface_exists(interface):
-                    hc.add_name_server_tags_recursor(['dhcp-' + interface,
-                                                      'dhcpv6-' + interface ])
+    # system_name_server may contain either addresses or DHCP interfaces.
+    for key in ('system_name_server', 'dhcp'):
+        for interface in dns.get(key, []):
+            if interface_exists(interface):
+                hc.add_name_server_tags_recursor([
+                    f'dhcp-{interface}', f'dhcpv6-{interface}',
+                ])
 
-        # hostsd will generate the forward-zones file
-        # the list and keys() are required as get returns a dict, not list
-        hc.delete_forward_zones(list(hc.get_forward_zones().keys()))
-        if 'domain' in dns:
-            zones = dns['domain']
-            for domain in zones.keys():
-                # 'name_server' is of the form
-                # {'192.0.2.1': {'port': 53}, '2001:db8::1': {'port': 853}, ...}
-                # canonicalize them as ['192.0.2.1:53', '[2001:db8::1]:853', ...]
-                zones[domain]['name_server'] = [(lambda h, p: f"{bracketize_ipv6(h)}:{p['port']}")(h, p)
-                                                for (h, p) in zones[domain]['name_server'].items()]
-            hc.add_forward_zones(zones)
+    hc.delete_forward_zones(list(hc.get_forward_zones()))
+    if 'domain' in dns:
+        zones = {
+            domain: {
+                **settings,
+                'name_server': [
+                    f"{bracketize_ipv6(host)}:{server['port']}"
+                    for host, server in settings['name_server'].items()
+                ],
+            }
+            for domain, settings in dns['domain'].items()
+        }
+        hc.add_forward_zones(zones)
 
-        # hostsd generates NTAs for the authoritative zones
-        # the list and keys() are required as get returns a dict, not list
-        hc.delete_authoritative_zones(list(hc.get_authoritative_zones()))
-        if 'authoritative_zones' in dns:
-            hc.add_authoritative_zones(list(map(lambda zone: zone['name'], dns['authoritative_zones'])))
+    hc.delete_authoritative_zones(list(hc.get_authoritative_zones()))
+    if 'authoritative_zones' in dns:
+        hc.add_authoritative_zones([
+            zone['name'] for zone in dns['authoritative_zones']
+        ])
+    result = hc.apply(defer_recursor_reload=True)
+    return hc, result.get('pending_reloads', {}), result.get('reload_instance')
 
-        # call hostsd to generate forward-zones and its lua-config-file
-        hc.apply()
 
-        ### finally (re)start pdns-recursor
-        call(f'systemctl reload-or-restart {systemd_service}')
+def _schedule_filtering_timer(dns):
+    if dns and any(dns['filtering_config'].values()):
+        _systemctl('start', 'vyos-dns-filtering.timer', optional=True)
+    else:
+        _systemctl('stop', 'vyos-dns-filtering.timer', optional=True)
+
+
+def apply(dns):
+    try:
+        with dns_filtering.apply_barrier():
+            if dns and dns['filtering_only'] and not dns_filtering.resolver_is_running():
+                dns['filtering_only'] = False
+            _generate_config(dns)
+            _apply(dns)
+            _schedule_filtering_timer(dns)
+    except (OSError, VyOSHostsdError, dns_filtering.FilteringError) as error:
+        raise ConfigError(str(error)) from error
+    if dns and any(dns['filtering_config'].values()):
+        _systemctl('start', '--no-block', 'vyos-dns-filtering.service', optional=True)
+
 
 if __name__ == '__main__':
     try:

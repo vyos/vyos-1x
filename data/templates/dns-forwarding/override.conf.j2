@@ -3,6 +3,7 @@ ConditionPathExists={{ config_file }}
 After=vyos-router.service
 
 [Service]
+ExecStartPost=-+/bin/sh -c 'test ! -e /run/vyos/dns-filtering/desired.json || /usr/bin/systemctl start --no-block vyos-dns-filtering.service'
 RuntimeDirectoryPreserve=yes
 ExecStart=
 ExecStart=/usr/sbin/pdns_recursor --daemon=no --write-pid=no --disable-syslog --log-timestamp=no --config-dir={{ config_dir }}

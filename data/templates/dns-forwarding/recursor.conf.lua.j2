@@ -7,6 +7,9 @@ dofile("/usr/share/pdns-recursor/lua-config/rootkeys.lua")
 -- Load lua from vyos-hostsd --
 dofile("{{ config_dir }}/recursor.vyos-hostsd.conf.lua")
 
+-- Load locally generated DNS filtering policy.
+dofile("/run/vyos/dns-filtering/recursor.conf.lua")
+
 -- ZoneToCache --
 {% if zone_cache is vyos_defined %}
 {%     set option_mapping = {
