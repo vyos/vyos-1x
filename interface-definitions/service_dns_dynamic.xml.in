@@ -135,18 +135,66 @@
                   </leafNode>
                   #include <include/generic-username.xml.i>
                   #include <include/generic-password.xml.i>
-                  <leafNode name="key">
+                  <tagNode name="tsig-key">
                     <properties>
-                      <help>File containing TSIG authentication key for RFC2136 nsupdate on remote DNS server</help>
+                      <help>TSIG key definition for RFC2136 nsupdate on remote DNS server</help>
                       <valueHelp>
-                        <format>filename</format>
-                        <description>File in /config/auth directory</description>
+                        <format>txt</format>
+                        <description>TSIG key name known to the remote DNS server</description>
                       </valueHelp>
                       <constraint>
-                        <validator name="file-path" argument="--strict --parent-dir /config/auth"/>
+                        #include <include/constraint/alpha-numeric-hyphen-underscore-dot.xml.i>
                       </constraint>
+                      <constraintErrorMessage>Invalid TSIG key name. May only contain letters, numbers, hyphen, underscore and dot</constraintErrorMessage>
                     </properties>
-                  </leafNode>
+                    <children>
+                      <leafNode name="algorithm">
+                        <properties>
+                          <help>TSIG key algorithm</help>
+                          <completionHelp>
+                            <list>md5 sha1 sha224 sha256 sha384 sha512</list>
+                          </completionHelp>
+                          <valueHelp>
+                            <format>md5</format>
+                            <description>MD5 HMAC algorithm</description>
+                          </valueHelp>
+                          <valueHelp>
+                            <format>sha1</format>
+                            <description>SHA1 HMAC algorithm</description>
+                          </valueHelp>
+                          <valueHelp>
+                            <format>sha224</format>
+                            <description>SHA224 HMAC algorithm</description>
+                          </valueHelp>
+                          <valueHelp>
+                            <format>sha256</format>
+                            <description>SHA256 HMAC algorithm</description>
+                          </valueHelp>
+                          <valueHelp>
+                            <format>sha384</format>
+                            <description>SHA384 HMAC algorithm</description>
+                          </valueHelp>
+                          <valueHelp>
+                            <format>sha512</format>
+                            <description>SHA512 HMAC algorithm</description>
+                          </valueHelp>
+                          <constraint>
+                            <regex>(md5|sha1|sha224|sha256|sha384|sha512)</regex>
+                          </constraint>
+                          <constraintErrorMessage>Invalid TSIG key algorithm</constraintErrorMessage>
+                        </properties>
+                        <defaultValue>sha256</defaultValue>
+                      </leafNode>
+                      <leafNode name="secret">
+                        <properties>
+                          <help>TSIG key secret (base64-encoded)</help>
+                          <constraint>
+                            <validator name="base64"/>
+                          </constraint>
+                        </properties>
+                      </leafNode>
+                    </children>
+                  </tagNode>
                   #include <include/dns/time-to-live.xml.i>
                   <leafNode name="wait-time">
                     <properties>

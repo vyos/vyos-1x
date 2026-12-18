@@ -14,8 +14,8 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+import os
 import unittest
-import tempfile
 
 from base_vyostest_shim import VyOSUnitTestSHIM
 
@@ -219,33 +219,54 @@ class TestServiceDDNS(VyOSUnitTestSHIM.TestCase):
         # Check if DDNS service can be configured and runs
         svc_path = name_path + ['vyos']
         proto = 'nsupdate'
+        tsig_key_name = 'ddns-key.vyos.io'
+        tsig_algorithm = 'sha512'  # non-default
+        tsig_secret = 'aGVsbG8='  # base64 encoded, arbitrary value
+        tsig_key_file = '/run/ddclient/vyos.key'
 
-        with tempfile.NamedTemporaryFile(prefix='/config/auth/') as key_file:
-            key_file.write(b'S3cretKey')
+        self.cli_set(svc_path + ['address', 'interface', interface])
+        self.cli_set(svc_path + ['protocol', proto])
+        self.cli_set(svc_path + ['server', server])
+        self.cli_set(svc_path + ['zone', zone])
+        self.cli_set(svc_path + ['ttl', ttl])
+        self.cli_set(svc_path + ['host-name', hostname])
+        self.cli_set(svc_path + ['ip-version', 'both'])
 
-            self.cli_set(svc_path + ['address', 'interface', interface])
-            self.cli_set(svc_path + ['protocol', proto])
-            self.cli_set(svc_path + ['server', server])
-            self.cli_set(svc_path + ['zone', zone])
-            self.cli_set(svc_path + ['key', key_file.name])
-            self.cli_set(svc_path + ['ttl', ttl])
-            self.cli_set(svc_path + ['host-name', hostname])
-            self.cli_set(svc_path + ['ip-version', 'both'])
-
-            # commit changes
+        # nsupdate requires exactly one 'tsig-key' with a 'secret'
+        with self.assertRaises(ConfigSessionError):
             self.cli_commit()
+        self.cli_set(
+            svc_path + ['tsig-key', tsig_key_name, 'algorithm', tsig_algorithm]
+        )
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+        self.cli_set(svc_path + ['tsig-key', tsig_key_name, 'secret', tsig_secret])
+        self.cli_set(svc_path + ['tsig-key', 'second', 'secret', tsig_secret])
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+        self.cli_delete(svc_path + ['tsig-key', 'second'])
 
-            # Check some generating config parameters
-            ddclient_conf = cmdl(['cat', DDCLIENT_CONF], sudo=True)
-            self.assertIn(f'usev4=ifv4', ddclient_conf)
-            self.assertIn(f'usev6=ifv6', ddclient_conf)
-            self.assertIn(f'ifv4={interface}', ddclient_conf)
-            self.assertIn(f'ifv6={interface}', ddclient_conf)
-            self.assertIn(f'protocol={proto}', ddclient_conf)
-            self.assertIn(f'server={server}', ddclient_conf)
-            self.assertIn(f'zone={zone}', ddclient_conf)
-            self.assertIn(f"password='{key_file.name}'", ddclient_conf)
-            self.assertIn(f'ttl={ttl}', ddclient_conf)
+        # commit changes
+        self.cli_commit()
+
+        # The TSIG key file is (re-)generated dynamically at commit time -
+        # it must never be a static, pre-existing file
+        tsig_key_content = cmdl(['cat', tsig_key_file], sudo=True)
+        self.assertIn(f'key "{tsig_key_name}"', tsig_key_content)
+        self.assertIn(f'algorithm hmac-{tsig_algorithm};', tsig_key_content)
+        self.assertIn(f'secret "{tsig_secret}";', tsig_key_content)
+
+        # Check some generating config parameters
+        ddclient_conf = cmdl(['cat', DDCLIENT_CONF], sudo=True)
+        self.assertIn('usev4=ifv4', ddclient_conf)
+        self.assertIn('usev6=ifv6', ddclient_conf)
+        self.assertIn(f'ifv4={interface}', ddclient_conf)
+        self.assertIn(f'ifv6={interface}', ddclient_conf)
+        self.assertIn(f'protocol={proto}', ddclient_conf)
+        self.assertIn(f'server={server}', ddclient_conf)
+        self.assertIn(f'zone={zone}', ddclient_conf)
+        self.assertIn(f"password='{tsig_key_file}'", ddclient_conf)
+        self.assertIn(f'ttl={ttl}', ddclient_conf)
 
     def test_05_dyndns_hostname(self):
         # Check if DDNS service can be configured and runs
@@ -375,6 +396,52 @@ class TestServiceDDNS(VyOSUnitTestSHIM.TestCase):
 
         # Cleanup VRF
         self.cli_delete(['vrf', 'name', vrf_name])
+
+    def test_09_dyndns_rfc2136_tsig_key_cleanup(self):
+        # The ephemeral TSIG key file generated for an nsupdate service must
+        # be removed again once that service is deleted or switched away
+        # from the 'nsupdate' protocol - it must never linger on disk with
+        # stale key material. A second, unrelated service is kept around so
+        # ddclient keeps running for the duration of the test.
+        keep_path = name_path + ['cloudflare']
+        self.cli_set(keep_path + ['address', 'interface', interface])
+        self.cli_set(keep_path + ['protocol', 'cloudflare'])
+        self.cli_set(keep_path + ['host-name', hostname])
+        self.cli_set(keep_path + ['zone', zone])
+        self.cli_set(keep_path + ['password', password])
+
+        svc_path = name_path + ['vyos']
+        tsig_key_file = '/run/ddclient/vyos.key'
+
+        self.cli_set(svc_path + ['address', 'interface', interface])
+        self.cli_set(svc_path + ['protocol', 'nsupdate'])
+        self.cli_set(svc_path + ['server', server])
+        self.cli_set(svc_path + ['zone', zone])
+        self.cli_set(svc_path + ['tsig-key', 'vyos-tsig', 'secret', 'aGVsbG8='])
+        self.cli_set(svc_path + ['host-name', hostname])
+        self.cli_commit()
+
+        # 'algorithm' not set - default applies
+        self.assertIn('algorithm hmac-sha256;', cmdl(['cat', tsig_key_file], sudo=True))
+
+        # 'tsig-key' is only valid with nsupdate
+        self.cli_set(keep_path + ['tsig-key', 'vyos-tsig', 'secret', 'aGVsbG8='])
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+        self.cli_delete(keep_path + ['tsig-key'])
+
+        # Switch the service away from 'nsupdate' - the stale key file for
+        # "vyos" must be removed even though ddclient keeps running because
+        # of the "cloudflare" service configured above
+        self.cli_delete(svc_path)
+        self.cli_set(svc_path + ['address', 'interface', interface])
+        self.cli_set(svc_path + ['protocol', 'cloudflare'])
+        self.cli_set(svc_path + ['host-name', hostname])
+        self.cli_set(svc_path + ['zone', zone])
+        self.cli_set(svc_path + ['password', password])
+        self.cli_commit()
+
+        self.assertFalse(os.path.exists(tsig_key_file))
 
 
 if __name__ == '__main__':
