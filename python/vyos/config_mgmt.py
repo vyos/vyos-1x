@@ -256,7 +256,8 @@ Proceed ?"""
         else:
             action = 'sg vyattacfg "/usr/bin/config-mgmt revert_soft"'
 
-        cmd = f'sudo systemd-run --quiet --on-active={minutes}m --unit={timer_name} {action}'
+        # --collect: a failed rollback must not keep the unit name taken
+        cmd = f'sudo systemd-run --quiet --collect --on-active={minutes}m --unit={timer_name} {action}'
         rc, out = rc_cmd(cmd)
         if rc != 0:
             msg = f'commit-confirm timer error: {out}'
@@ -524,7 +525,10 @@ Proceed ?"""
                 try:
                     msg = self.commit_confirm_start_timer()
                 except ConfigMgmtError as e:
-                    print(str(e))
+                    msg = (
+                        f'{e}\nWARNING: the commit-confirm timer was not started, '
+                        'the changes are active and will not be reverted.'
+                    )
                 print(msg)
             return
 
