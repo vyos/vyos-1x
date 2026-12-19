@@ -20,6 +20,7 @@ import sys
 import vyos.opmode
 
 from vyos.system.disk import find_esp_mounts
+from vyos.utils.boot import boot_image_file
 from vyos.utils.boot import is_uefi_system
 from vyos.utils.system import get_secure_boot_certificates
 from vyos.utils.system import get_secure_boot_signatures
@@ -117,7 +118,7 @@ def _get_raw_detail():
         if not esps:
             detail.append({'name' : name, 'path' : f'/{ESP_VYOS_DIR}/{binary}',
                            'device' : None, 'present' : False, 'signatures' : []})
-    detail.append(_get_component('Linux Kernel', '/boot/vmlinuz'))
+    detail.append(_get_component('Linux Kernel', boot_image_file('vmlinuz')))
     return detail
 
 def _common_name(dn: str) -> str:

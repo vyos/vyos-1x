@@ -145,8 +145,8 @@ DIR_ROOTFS_SRC: str = f'{DIR_INSTALLATION}/root_src'
 DIR_ROOTFS_DST: str = f'{DIR_INSTALLATION}/root_dst'
 DIR_ISO_MOUNT: str = f'{DIR_INSTALLATION}/iso_src'
 DIR_DST_ROOT: str = f'{DIR_INSTALLATION}/disk_dst'
-DIR_KERNEL_SRC: str = '/boot/'
-FILE_ROOTFS_SRC: str = '/usr/lib/live/mount/medium/live/filesystem.squashfs'
+DIR_KERNEL_SRC: str = '/usr/lib/live/mount/medium/live/'
+FILE_ROOTFS_SRC: str = f'{DIR_KERNEL_SRC}filesystem.squashfs'
 ISO_DOWNLOAD_PATH: str = ''
 
 external_download_script: str = f'{base_dir}/simple-download.py'
@@ -1011,8 +1011,13 @@ def install_image() -> None:
         # copy system image and kernel files
         print('Copying system image files')
         for file in Path(DIR_KERNEL_SRC).iterdir():
-            if file.is_file():
+            if file.is_file() and (file.match('initrd*') or
+                                   file.match('vmlinuz*')):
                 copy(file, f'{DIR_DST_ROOT}/boot/{image_name}/')
+        # the initrd on the boot medium lacks the RAID changes
+        if is_raid_install(install_target):
+            for file in Path(f'{DIR_DST_ROOT}/boot/{image_name}').glob('initrd*'):
+                copy(raid.INITRAMFS_PATH, file)
         copy(FILE_ROOTFS_SRC,
              f'{DIR_DST_ROOT}/boot/{image_name}/{image_name}.squashfs')
 
