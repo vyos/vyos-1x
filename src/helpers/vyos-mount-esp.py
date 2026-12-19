@@ -15,8 +15,8 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 # Mount the EFI System Partitions of an installed UEFI system read-only, so
-# the boot chain (shim, GRUB) can be inspected at runtime. Nothing writes to
-# the ESP outside of "install image", which mounts it on its own.
+# the boot chain (shim, GRUB) can be inspected at runtime. "add system image"
+# remounts them read-write while it updates shim and GRUB.
 
 import os
 import sys
