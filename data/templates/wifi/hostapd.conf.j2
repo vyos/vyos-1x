@@ -270,8 +270,8 @@ wep_key_len_broadcast=5
 wep_key_len_unicast=5
 wep_default_key=0
 {%     if security.wep.key is vyos_defined %}
-{%         for key in sec_wep_key %}
-wep_key{{ loop.index -1 }}={{ security.wep.key }}
+{%         for key in security.wep.key %}
+wep_key{{ loop.index0 }}={{ key }}
 {%         endfor %}
 {%     endif %}
 {% elif security.wpa is vyos_defined %}
