@@ -13,6 +13,8 @@
 # You should have received a copy of the GNU Lesser General Public
 # License along with this library.  If not, see <http://www.gnu.org/licenses/>.
 
+import os
+
 from json import loads as json_loads
 from os import sync
 from dataclasses import dataclass
@@ -22,6 +24,12 @@ from psutil import disk_partitions
 
 from vyos.utils.process import run, cmdl
 
+# GPT partition type of an EFI System Partition (ESP)
+ESP_PARTTYPE = 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b'
+# Where the ESPs of an installed system are mounted (read-only) during boot,
+# the second one only exists on a RAID1 installation
+ESP_MOUNTPOINTS = ['/boot/efi', '/boot/efi2']
+SYSFS_BLOCK = '/sys/class/block'
 
 @dataclass
 class DiskDetails:
@@ -57,6 +65,63 @@ def find_persistence() -> str:
         if partition.mountpoint.endswith('/persistence'):
             return partition.mountpoint
     return ''
+
+
+def find_esp() -> list[str]:
+    """Find the EFI System Partitions of the drives holding the persistence
+    partition - one per drive, thus two on a RAID1 installation
+
+    Returns:
+        list[str]: Paths to the ESPs, empty if not installed (live system)
+    """
+    persistence = find_persistence()
+    root = next((p.device for p in disk_partitions()
+                 if persistence and p.mountpoint == persistence), None)
+    if not root:
+        return []
+
+    # Walk sysfs down from the persistence device to the drives it lives on,
+    # following the members of a RAID set
+    drives = set()
+    pending = [os.path.basename(root)]
+    while pending:
+        name = pending.pop()
+        sysfs = os.path.realpath(f'{SYSFS_BLOCK}/{name}')
+        members = os.listdir(f'{sysfs}/slaves') if os.path.isdir(f'{sysfs}/slaves') else []
+        if members:
+            pending.extend(members)
+        elif os.path.exists(f'{sysfs}/partition'):
+            pending.append(os.path.basename(os.path.dirname(sysfs)))
+        else:
+            drives.add(f'/dev/{name}')
+
+    return esp_partitions(drives)
+
+
+def esp_partitions(drives: set[str]) -> list[str]:
+    """Find the EFI System Partitions on the given drives
+
+    Args:
+        drives (set[str]): paths to drives (for example: {'/dev/sda'})
+
+    Returns:
+        list[str]: Paths to the ESPs
+    """
+    lsblk = json_loads(cmdl(['lsblk', '--json', '--paths', '--list',
+                             '--output', 'NAME,PKNAME,PARTTYPE']))
+    return sorted(d['name'] for d in lsblk.get('blockdevices', [])
+                  if d.get('pkname') in drives and
+                  (d.get('parttype') or '').lower() == ESP_PARTTYPE)
+
+
+def find_esp_mounts() -> list[tuple[str, str]]:
+    """Find the ESPs mounted during boot
+
+    Returns:
+        list[tuple[str, str]]: (device, mountpoint) in mountpoint order
+    """
+    mounts = {p.mountpoint: p.device for p in disk_partitions()}
+    return [(mounts[m], m) for m in ESP_MOUNTPOINTS if m in mounts]
 
 
 def parttable_create(drive_path: str, root_size: int) -> None:

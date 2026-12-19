@@ -184,35 +184,44 @@ def get_secure_boot_state() -> bool:
     tmp = cmdl(['mokutil', '--sb-state'], expect=[0, 255])
     return bool('enabled' in tmp)
 
-def get_secure_boot_certificates(kernel: str='/boot/vmlinuz') -> list:
+def get_secure_boot_signatures(image: str='/boot/vmlinuz') -> list:
     """
-    Return the signature certificates of the given Linux Kernel image as a
-    list of dictionaries with the keys "issuer" and "subject". Returns an
-    empty list if the image is unsigned or the signature could not be read.
+    Return the Authenticode signatures of the given EFI binary or Linux Kernel
+    image. Every signature is a list of its certificates, each a dictionary
+    with the keys "issuer" and "subject". Returns an empty list if the image
+    is unsigned or the signatures could not be read.
     """
     from vyos.utils.process import cmdl
     try:
-        tmp = cmdl(['sbverify', '--list', kernel])
+        tmp = cmdl(['sbverify', '--list', image])
     except OSError:
         return []
 
-    certificates = []
+    signatures = []
     subject = None
     in_certificates = False
     for line in tmp.splitlines():
         line = line.strip()
         if line.startswith('signature '):
             in_certificates = False
+            signatures.append([])
         elif line == 'image signature certificates:':
             in_certificates = True
         elif in_certificates and line.startswith('- subject:'):
             subject = line.removeprefix('- subject:').strip()
-        elif in_certificates and line.startswith('issuer:') and subject:
+        elif in_certificates and line.startswith('issuer:') and subject and signatures:
             issuer = line.removeprefix('issuer:').strip()
-            certificates.append({'issuer': issuer, 'subject': subject})
+            signatures[-1].append({'issuer': issuer, 'subject': subject})
             subject = None
 
-    return certificates
+    return [signature for signature in signatures if signature]
+
+def get_secure_boot_certificates(kernel: str='/boot/vmlinuz') -> list:
+    """
+    Return the certificates of all signatures of the given Linux Kernel image
+    as one flat list, see get_secure_boot_signatures()
+    """
+    return [cert for sig in get_secure_boot_signatures(kernel) for cert in sig]
 
 def verify_secure_boot_signature(kernel: str) -> bool:
     """
