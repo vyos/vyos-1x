@@ -28,6 +28,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from vyos.ifconfig.ifname_store import RenameError
 from vyos.ifconfig.ifname_store import STORE_VERSION
 from vyos.ifconfig.ifname_store import canonical_sort_key
 from vyos.ifconfig.ifname_store import config_dir_is_mounted
@@ -41,8 +42,11 @@ from vyos.ifconfig.ifname_store import port_label_index
 from vyos.ifconfig.ifname_store import is_vmware_nic
 from vyos.ifconfig.ifname_store import _LABEL_UNKNOWN
 from vyos.ifconfig.ifname_store import permanent_mac
+from vyos.ifconfig.ifname_store import recorded_mac
+from vyos.ifconfig.ifname_store import rename
 from vyos.ifconfig.ifname_store import render_link
 from vyos.ifconfig.ifname_store import resolve
+from vyos.ifconfig.ifname_store import running_names
 from vyos.ifconfig.ifname_store import sync_link_files
 from vyos.ifconfig.ifname_store import save_store
 
@@ -476,6 +480,17 @@ class TestHyperV(unittest.TestCase):
         sync_link_files(store, link_dir=tmp, devices=devices)
         sync_link_files(store, link_dir=tmp, devices=devices[:3])
         self.assertIn('Driver=hv_netvsc', (tmp / '10-vyos-eth3.link').read_text())
+
+    def test_a_renamed_absent_nic_keeps_its_driver_pin(self):
+        devices = self.nics()
+        _, store, _ = resolve(devices, empty_store())
+        tmp = self.link_dir()
+        sync_link_files(store, link_dir=tmp, devices=devices)
+        store = rename(store, 'eth3', 'eth23')
+        sync_link_files(store, link_dir=tmp, devices=devices[:3])
+        self.assertFalse((tmp / '10-vyos-eth3.link').exists())
+        self.assertIn('Driver=hv_netvsc',
+                      (tmp / '10-vyos-eth23.link').read_text())
 
 
 class TestReplacedHardware(unittest.TestCase):
@@ -1315,3 +1330,270 @@ class TestDiscoverDevices(unittest.TestCase):
         # parked as vf_* by 63-hyperv-vf-net.rules; shares its synthetic
         # parent's MAC and must not be taken for a second interface
         self.assertNotIn('vf_eth0', self._names())
+
+
+class TestRename(unittest.TestCase):
+    """T9630: renaming moves everything recorded under a name, and records
+    the rename as pending for the boot to carry into the configuration.
+    """
+
+    def setUp(self):
+        self.store = store_of(
+            {'eth0': 'pci-0000:00:12.0', 'eth1': 'pci-0000:00:13.0',
+             'eth2': 'pci-0000:00:14.0'},
+            hardware={'eth0': 'aa:00:00:00:00:00', 'eth1': 'aa:00:00:00:00:01',
+                      'eth2': 'aa:00:00:00:00:02'})
+
+    def test_everything_recorded_under_the_name_moves(self):
+        self.store['absent'] = ['eth1']
+        self.store['hyperv'] = ['eth1']
+        s = rename(self.store, 'eth1', 'eth23')
+        self.assertEqual(s['interfaces']['eth23'], 'ID_PATH=pci-0000:00:13.0')
+        self.assertEqual(s['hardware']['eth23'], 'aa:00:00:00:00:01')
+        self.assertNotIn('eth1', s['interfaces'])
+        self.assertNotIn('eth1', s['hardware'])
+        self.assertEqual(s['absent'], ['eth23'])
+        self.assertEqual(s['hyperv'], ['eth23'])
+        self.assertEqual(s['pending'], {'eth1': 'eth23'})
+
+    def test_the_original_is_left_alone(self):
+        rename(self.store, 'eth1', 'eth23')
+        self.assertIn('eth1', self.store['interfaces'])
+        self.assertNotIn('pending', self.store)
+
+    def test_a_taken_name_swaps(self):
+        s = rename(self.store, 'eth1', 'eth2')
+        self.assertEqual(s['interfaces']['eth1'], 'ID_PATH=pci-0000:00:14.0')
+        self.assertEqual(s['interfaces']['eth2'], 'ID_PATH=pci-0000:00:13.0')
+        self.assertEqual(s['hardware']['eth2'], 'aa:00:00:00:00:01')
+        self.assertEqual(s['pending'], {'eth1': 'eth2', 'eth2': 'eth1'})
+
+    def test_renaming_again_moves_only_the_target(self):
+        s = rename(rename(self.store, 'eth1', 'eth23'), 'eth23', 'eth5')
+        self.assertEqual(s['pending'], {'eth1': 'eth5'})
+
+    def test_renaming_back_cancels(self):
+        s = rename(rename(self.store, 'eth1', 'eth23'), 'eth23', 'eth1')
+        self.assertNotIn('pending', s)
+        self.assertEqual(s['interfaces'], self.store['interfaces'])
+        self.assertEqual(s['hardware'], self.store['hardware'])
+
+    def test_swapping_back_cancels(self):
+        s = rename(rename(self.store, 'eth1', 'eth2'), 'eth2', 'eth1')
+        self.assertNotIn('pending', s)
+
+    def test_a_freed_name_can_be_taken_by_another_interface(self):
+        # the configuration's eth1 moves to eth23, its eth2 to eth1
+        s = rename(rename(self.store, 'eth1', 'eth23'), 'eth2', 'eth1')
+        self.assertEqual(s['pending'], {'eth1': 'eth23', 'eth2': 'eth1'})
+        self.assertEqual(s['interfaces']['eth1'], 'ID_PATH=pci-0000:00:14.0')
+
+    def test_refused(self):
+        for old, new in (('eth9', 'eth23'),     # not in the map
+                         ('eth1', 'eth1'),      # nothing to do
+                         ('eth1', 'wlan0'),     # not an ethernet name
+                         ('eth1', 'eth1.10'),
+                         ('eth1', 'lan'),
+                         ('eth1', 'eth'),
+                         ('eth1', 'eth01'),
+                         ('eth1', 'eth2\n'),
+                         ('eth1', 'eth\u0662'),       # not an ASCII digit
+                         ('eth1', 'eth' + '1' * 8),    # no room for a VLAN
+                         ('wwan0', 'eth23')):
+            with self.subTest(old=old, new=new):
+                self.store['interfaces'].setdefault('wwan0', 'ID_PATH=usb-1')
+                with self.assertRaises(RenameError):
+                    rename(self.store, old, new)
+
+    def test_the_longest_name_the_kernel_takes(self):
+        # eth9999999.4094 is 15 characters
+        s = rename(self.store, 'eth1', 'eth' + '9' * 7)
+        self.assertIn('eth' + '9' * 7, s['interfaces'])
+
+    def test_the_old_name_of_a_pending_rename_points_at_the_new(self):
+        s = rename(self.store, 'eth1', 'eth23')
+        with self.assertRaisesRegex(RenameError, "rename 'eth23' instead"):
+            rename(s, 'eth1', 'eth5')
+
+    def test_a_rename_the_configuration_did_not_follow_only_goes_back(self):
+        s = {**rename(self.store, 'eth1', 'eth23'),
+             'renamed': {'eth1': 'eth23'}}
+        for old, new in (('eth23', 'eth5'), ('eth2', 'eth23'),
+                         ('eth2', 'eth1')):
+            with self.subTest(old=old, new=new):
+                with self.assertRaisesRegex(RenameError, 'back to'):
+                    rename(s, old, new)
+        back = rename(s, 'eth23', 'eth1')
+        self.assertNotIn('pending', back)
+        self.assertNotIn('renamed', back)
+        # unrelated interfaces are free to move
+        self.assertEqual(rename(s, 'eth2', 'eth24')['renamed'],
+                         {'eth1': 'eth23'})
+
+    def test_the_boot_record_outlives_an_unrelated_rename(self):
+        s = {**rename(self.store, 'eth1', 'eth23'),
+             'renamed': {'eth1': 'eth23'},
+             'renamed_config': {'digest': 'x', 'applied': {'eth1': 'eth23'}}}
+        self.assertEqual(rename(s, 'eth2', 'eth24')['renamed_config'],
+                         s['renamed_config'])
+        # ... but not the pair it was about
+        self.assertNotIn('renamed_config', rename(s, 'eth23', 'eth1'))
+
+    def test_renamed_back_keeps_the_running_name_until_the_boot(self):
+        s = {**rename(self.store, 'eth1', 'eth23'),
+             'renamed': {'eth1': 'eth23'}}
+        back = rename(s, 'eth23', 'eth1')
+        self.assertEqual(back['returning'], {'eth23': 'eth1'})
+        self.assertEqual(running_names(back), {'eth23': 'eth1'})
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'map.json'
+            path.write_text(json.dumps(back))
+            self.assertEqual(load_store(path)['returning'], {'eth23': 'eth1'})
+        # its running name is not handed to new hardware meanwhile
+        self.assertIn('eth23', resolve([], back)[1].get('returning', {}))
+        # the boot knows it by its running name
+        with tempfile.TemporaryDirectory() as d:
+            sync_link_files(back, Path(d), hold_pending=True)
+            self.assertIn('Name=eth23\n',
+                          (Path(d) / '10-vyos-eth23.link').read_text())
+        for old, new in (('eth1', 'eth5'), ('eth2', 'eth23')):
+            with self.subTest(old=old, new=new):
+                with self.assertRaisesRegex(RenameError, 'reboot first'):
+                    rename(back, old, new)
+        # and going forward again is where it was
+        again = rename(back, 'eth1', 'eth23')
+        self.assertEqual(again['pending'], {'eth1': 'eth23'})
+        self.assertEqual(again['renamed'], {'eth1': 'eth23'})
+        self.assertNotIn('returning', again)
+
+    def test_a_swap_renamed_back_keeps_both_running_names(self):
+        s = {**rename(self.store, 'eth1', 'eth2'),
+             'renamed': {'eth1': 'eth2', 'eth2': 'eth1'}}
+        back = rename(s, 'eth2', 'eth1')
+        self.assertEqual(back['returning'], {'eth1': 'eth2', 'eth2': 'eth1'})
+        self.assertNotIn('pending', back)
+
+    def test_the_boot_record_survives_a_load_and_a_pass(self):
+        s = {**rename(self.store, 'eth1', 'eth23'),
+             'renamed': {'eth1': 'eth23', 'eth9': 'eth99'},
+             'renamed_config': {'digest': 'x',
+                                'applied': {'eth1': 'eth23', 'eth7': 'eth8'}}}
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch('vyos.ifconfig.ifname_store.encrypted_config_volume',
+                        return_value=False):
+            p = Path(d) / 'interface-mapping.json'
+            self.assertTrue(save_store(s, p))
+            loaded = load_store(p)
+        # only what is still pending
+        self.assertEqual(loaded['renamed'], {'eth1': 'eth23'})
+        self.assertEqual(loaded['renamed_config'],
+                         {'digest': 'x', 'applied': {'eth1': 'eth23'}})
+        _, new_store, _ = resolve([], loaded)
+        self.assertEqual(new_store['renamed'], {'eth1': 'eth23'})
+        self.assertEqual(new_store['renamed_config'],
+                         loaded['renamed_config'])
+
+    def test_a_malformed_boot_record_is_dropped_on_load(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'interface-mapping.json'
+            p.write_text(json.dumps({
+                **rename(self.store, 'eth1', 'eth23'),
+                'renamed': ['eth1'], 'renamed_config': 'x'}))
+            loaded = load_store(p)
+        self.assertNotIn('renamed', loaded)
+        self.assertNotIn('renamed_config', loaded)
+
+    def test_pending_survives_a_load(self):
+        s = rename(self.store, 'eth1', 'eth23')
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch('vyos.ifconfig.ifname_store.encrypted_config_volume',
+                        return_value=False):
+            p = Path(d) / 'interface-mapping.json'
+            self.assertTrue(save_store(s, p))
+            self.assertEqual(load_store(p), s)
+
+    def test_a_pending_rename_to_an_unknown_name_is_dropped_on_load(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'interface-mapping.json'
+            p.write_text(json.dumps({**self.store,
+                                     'pending': {'eth7': 'eth99', 'eth8': 1}}))
+            self.assertNotIn('pending', load_store(p))
+
+    def test_resolve_keeps_it_and_names_by_the_map(self):
+        s = rename(self.store, 'eth1', 'eth23')
+        devices = [dev('eth0', 'pci-0000:00:12.0', 'aa:00:00:00:00:00'),
+                   dev('eth1', 'pci-0000:00:13.0', 'aa:00:00:00:00:01'),
+                   dev('eth2', 'pci-0000:00:14.0', 'aa:00:00:00:00:02')]
+        plan, new_store, _ = resolve(devices, s)
+        self.assertEqual(plan, {'eth1': 'eth23'})
+        self.assertEqual(new_store['pending'], {'eth1': 'eth23'})
+
+    def test_new_hardware_does_not_take_a_name_renamed_away(self):
+        # the running system still has the port under the old name
+        s = rename(self.store, 'eth1', 'eth23')
+        devices = [dev('eth0', 'pci-0000:00:12.0', 'aa:00:00:00:00:00'),
+                   dev('eth1', 'pci-0000:00:13.0', 'aa:00:00:00:00:01'),
+                   dev('eth2', 'pci-0000:00:14.0', 'aa:00:00:00:00:02'),
+                   dev('eth3', 'pci-0000:00:15.0', 'aa:00:00:00:00:03')]
+        _, new_store, report = resolve(devices, s)
+        self.assertEqual(list(report['bootstrapped']), ['eth3'])
+        self.assertNotIn('eth1', new_store['interfaces'])
+
+    def _links(self, store, hold):
+        with tempfile.TemporaryDirectory() as d:
+            sync_link_files(self.store, Path(d))
+            sync_link_files(store, Path(d), hold_pending=hold)
+            return {p.name: p.read_text() for p in Path(d).iterdir()}
+
+    def test_link_files_follow_the_rename_at_the_boot(self):
+        links = self._links(rename(self.store, 'eth1', 'eth23'), hold=False)
+        self.assertNotIn('10-vyos-eth1.link', links)
+        self.assertIn('Property=ID_PATH=pci-0000:00:13.0\n',
+                      links['10-vyos-eth23.link'])
+        self.assertIn('Name=eth23\n', links['10-vyos-eth23.link'])
+
+    def test_link_files_keep_the_running_name_until_the_boot(self):
+        # a port probed again before the reboot must not take the new name
+        # out from under the configuration still using the old one
+        links = self._links(rename(self.store, 'eth1', 'eth23'), hold=True)
+        self.assertNotIn('10-vyos-eth23.link', links)
+        self.assertIn('Property=ID_PATH=pci-0000:00:13.0\n',
+                      links['10-vyos-eth1.link'])
+        self.assertIn('Name=eth1\n', links['10-vyos-eth1.link'])
+
+    def test_a_held_swap_keeps_both_running_names(self):
+        links = self._links(rename(self.store, 'eth1', 'eth2'), hold=True)
+        self.assertIn('Property=ID_PATH=pci-0000:00:13.0\n',
+                      links['10-vyos-eth1.link'])
+        self.assertIn('Property=ID_PATH=pci-0000:00:14.0\n',
+                      links['10-vyos-eth2.link'])
+
+    def test_a_rename_the_boot_carried_out_is_not_held(self):
+        # the boot renamed the interface already, only the configuration
+        # could not follow - its running name is the new one
+        s = {**rename(self.store, 'eth1', 'eth23'),
+             'renamed': {'eth1': 'eth23'}}
+        links = self._links(s, hold=True)
+        self.assertIn('Name=eth23\n', links['10-vyos-eth23.link'])
+        self.assertNotIn('10-vyos-eth1.link', links)
+
+    def test_the_old_name_finds_its_own_address_until_the_boot(self):
+        # a commit before the reboot restores the hardware address by the
+        # name the running system still uses - after a swap, the other
+        # name's record is the other card's
+        s = rename(self.store, 'eth1', 'eth2')
+        with mock.patch('vyos.ifconfig.ifname_store.load_store',
+                        return_value=s):
+            self.assertEqual(recorded_mac('eth1'), 'aa:00:00:00:00:01')
+            self.assertEqual(recorded_mac('eth2'), 'aa:00:00:00:00:02')
+            self.assertEqual(recorded_mac('eth0'), 'aa:00:00:00:00:00')
+
+    def test_after_the_boot_renamed_it_the_new_name_finds_its_address(self):
+        # the configuration may not have followed, but the interface carries
+        # its new name: nothing to translate any more
+        s = {**rename(self.store, 'eth1', 'eth2'),
+             'renamed': {'eth1': 'eth2', 'eth2': 'eth1'}}
+        with mock.patch('vyos.ifconfig.ifname_store.load_store',
+                        return_value=s):
+            self.assertEqual(recorded_mac('eth2'), 'aa:00:00:00:00:01')
+            self.assertEqual(recorded_mac('eth1'), 'aa:00:00:00:00:02')
