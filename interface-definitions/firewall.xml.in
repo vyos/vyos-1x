@@ -188,6 +188,7 @@
                   <multi/>
                 </properties>
               </leafNode>
+              #include <include/interface/vrf-multi.xml.i>
               #include <include/generic-description.xml.i>
             </children>
           </tagNode>

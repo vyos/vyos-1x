@@ -1,0 +1,20 @@
+set firewall group interface-group G1 vrf 'V1'
+set firewall group interface-group G2 interface 'eth1'
+set firewall group interface-group G2 vrf 'V1'
+set firewall group interface-group G2 vrf 'V2'
+set firewall ipv4 forward filter default-action 'accept'
+set firewall ipv4 forward filter rule 10 action 'accept'
+set firewall ipv4 forward filter rule 10 inbound-interface group 'G1'
+set firewall ipv4 forward filter rule 20 action 'drop'
+set firewall ipv4 forward filter rule 20 inbound-interface group 'G2'
+set firewall ipv4 forward filter rule 30 action 'drop'
+set firewall ipv4 forward filter rule 30 destination address '192.0.2.1'
+set interfaces ethernet eth0
+set interfaces ethernet eth1
+set interfaces loopback lo
+set system console device @SERIAL_DEVICE@ speed '@SERIAL_SPEED@'
+set system host-name 'vyos'
+set system login user vyos authentication encrypted-password '$6$O5gJRlDYQpj$MtrCV9lxMnZPMbcxlU7.FI793MImNHznxGoMFgm3Q6QP3vfKJyOSRCt3Ka/GzFQyW1yZS4NS616NLHaIPPFHc0'
+set system login user vyos authentication plaintext-password ''
+set vrf name V1 table '1001'
+set vrf name V2 table '1002'

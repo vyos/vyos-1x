@@ -177,6 +177,11 @@ def get_config(config=None):
             policy_type = policy_type.replace('-', '_')
             dict_set_nested(f'policy.{policy_type}', tmp, vrf)
 
+    fw_if_groups = conf.get_config_dict(['firewall', 'group', 'interface-group'],
+                                        key_mangling=('-', '_'),
+                                        no_tag_node_value_mangle=True,
+                                        get_first_key=True)
+
     # determine which VRF has been removed
     for name in node_changed(conf, base + ['name']):
         if 'vrf_remove' not in vrf:
@@ -193,6 +198,10 @@ def get_config(config=None):
         if 'policy' in vrf:
             for key, _ in dict_search_recursive(vrf['policy'], 'vrf'):
                 if key == name: vrf['vrf_remove'][name]['policy'] = {}
+        # get firewall interface-groups referencing the VRF
+        groups = [group for group, group_conf in fw_if_groups.items()
+                  if name in group_conf.get('vrf', [])]
+        if groups: vrf['vrf_remove'][name]['firewall_group'] = groups
 
     if 'name' in vrf:
         vrf['conntrack'] = conntrack_required(conf)
@@ -213,6 +222,8 @@ def verify(vrf):
                 raise ConfigError(f'{err} it still has static routes installed!')
             if 'policy' in config:
                 raise ConfigError(f'{err} it still has policy routes!')
+            if 'firewall_group' in config:
+                raise ConfigError(f'{err} it is still used by firewall interface-group!')
 
     if 'name' in vrf:
         reserved_names = ['add', 'all', 'broadcast', 'default', 'delete', 'dev',
