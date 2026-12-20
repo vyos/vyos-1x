@@ -1,0 +1,36 @@
+<?xml version="1.0"?>
+<interfaceDefinition>
+  <node name="rename">
+    <properties>
+      <help>Rename an object</help>
+    </properties>
+    <children>
+      <node name="interfaces">
+        <properties>
+          <help>Rename an interface</help>
+        </properties>
+        <children>
+          <tagNode name="ethernet">
+            <properties>
+              <help>Ethernet interface to rename</help>
+              <completionHelp>
+                <script>${vyos_op_scripts_dir}/interfaces_rename.py --list</script>
+              </completionHelp>
+            </properties>
+            <children>
+              <tagNode name="to">
+                <properties>
+                  <help>New name, applied on the next boot</help>
+                  <completionHelp>
+                    <list>&lt;ethN&gt;</list>
+                  </completionHelp>
+                </properties>
+                <command>sudo ${vyos_op_scripts_dir}/interfaces_rename.py --interface "${4}" --new-name "${6}"</command>
+              </tagNode>
+            </children>
+          </tagNode>
+        </children>
+      </node>
+    </children>
+  </node>
+</interfaceDefinition>

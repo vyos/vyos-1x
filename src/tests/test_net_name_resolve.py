@@ -35,6 +35,8 @@ resolver = prepare_module(
     'vyos_net_name_resolve')
 
 _container_patcher = None
+_lock_patcher = None
+_lock_dir = None
 
 
 def setUpModule():
@@ -46,10 +48,18 @@ def setUpModule():
     _container_patcher = mock.patch.object(
         resolver, 'is_running_as_container', return_value=False)
     _container_patcher.start()
+    # the pass takes the store lock, which lives under /run on a router
+    global _lock_patcher, _lock_dir
+    _lock_dir = tempfile.mkdtemp()
+    _lock_patcher = mock.patch('vyos.ifconfig.ifname_store.lock_path',
+                               Path(_lock_dir) / 'lock')
+    _lock_patcher.start()
 
 
 def tearDownModule():
     _container_patcher.stop()
+    _lock_patcher.stop()
+    shutil.rmtree(_lock_dir, ignore_errors=True)
 
 
 def device(name, mac, path='', wireless=False):
@@ -385,6 +395,130 @@ class TestHotplugPass(unittest.TestCase):
 
     def test_the_hotplug_pass_does_not(self):
         self.assertFalse(self._main(True).kwargs['adopt'])
+
+
+class TestPendingRename(unittest.TestCase):
+    """T9630: an operator's rename is carried out at the next boot, where the
+    configuration is renamed with it. A pass on the running system must not
+    rename the interface from under the configuration still using it - that
+    the pass leaves it alone is covered by a smoketest.
+    """
+
+    store = {'interfaces': {'eth23': 'ID_PATH=pci-0000:00:13.0'},
+             'hardware': {}, 'pending': {'eth1': 'eth23'}}
+
+    def test_the_rename_is_held(self):
+        allowed, held = resolver.hold_pending_renames(
+            {'eth1': 'eth23', 'eth5': 'eth6'}, self.store)
+        self.assertEqual(allowed, {'eth5': 'eth6'})
+        self.assertEqual(held, {'eth1': 'eth23'})
+
+    def test_both_halves_of_a_swap_are_held(self):
+        store = {**self.store, 'pending': {'eth1': 'eth2', 'eth2': 'eth1'}}
+        allowed, held = resolver.hold_pending_renames(
+            {'eth1': 'eth2', 'eth2': 'eth1'}, store)
+        self.assertEqual(allowed, {})
+        self.assertEqual(held, {'eth1': 'eth2', 'eth2': 'eth1'})
+
+    def test_a_rename_a_boot_carried_out_is_not_held(self):
+        # the interface carries its new name already
+        store = {**self.store, 'renamed': {'eth1': 'eth23'}}
+        allowed, held = resolver.hold_pending_renames(
+            {'eth8': 'eth23'}, store)
+        self.assertEqual(allowed, {'eth8': 'eth23'})
+        self.assertEqual(held, {})
+
+    def test_a_rename_back_is_held_until_the_boot(self):
+        store = {**self.store, 'pending': {},
+                 'interfaces': {'eth1': 'ID_PATH=pci-0000:00:13.0'},
+                 'returning': {'eth23': 'eth1'}}
+        allowed, held = resolver.hold_pending_renames({'eth23': 'eth1'}, store)
+        self.assertEqual((allowed, held), ({}, {'eth23': 'eth1'}))
+
+    def _bulk(self, plan, store, fail):
+        """Renames the plan with the final renames in fail failing, then
+        whatever the boot rolls back. Returns (applied, interface names)."""
+        names = {old: old for old in plan}
+        commands = []
+
+        def fake_run(command, *_a, **_kw):
+            commands.append(command)
+            parts = command.split()
+            if parts[-2] != 'name':
+                return 0
+            old, new = parts[4], parts[-1]
+            if (old, new) in fail:
+                fail.discard((old, new))
+                return 1
+            for hw, name in names.items():
+                if name == old:
+                    names[hw] = new
+            return 0
+
+        def ifindex(name):
+            # stays with the port whatever it is called
+            return next(hw for hw, n in names.items() if n == name)
+
+        with mock.patch.object(resolver, 'run', side_effect=fake_run), \
+             mock.patch.object(resolver, 'get_ifindex', side_effect=ifindex):
+            stranded = {}
+            applied = resolver.safe_bulk_rename(plan, stranded)
+            resolver.undo_partial_renames(plan, store, applied, stranded)
+        return applied, names
+
+    def test_a_swap_half_done_is_rolled_back(self):
+        store = {'interfaces': {}, 'hardware': {},
+                 'pending': {'eth1': 'eth2', 'eth2': 'eth1'}}
+        plan = {'eth1': 'eth2', 'eth2': 'eth1', 'eth5': 'eth6'}
+        applied, names = self._bulk(plan, store, {('vyetheth1', 'eth2')})
+        # each port is back under its own name, the unrelated one is done
+        self.assertEqual(names, {'eth1': 'eth1', 'eth2': 'eth2',
+                                 'eth5': 'eth6'})
+        self.assertEqual(applied, {'eth5': 'eth6'})
+
+    def test_a_whole_swap_is_kept(self):
+        store = {'interfaces': {}, 'hardware': {},
+                 'pending': {'eth1': 'eth2', 'eth2': 'eth1'}}
+        applied, names = self._bulk({'eth1': 'eth2', 'eth2': 'eth1'}, store,
+                                    set())
+        self.assertEqual(names, {'eth1': 'eth2', 'eth2': 'eth1'})
+        self.assertEqual(applied, {'eth1': 'eth2', 'eth2': 'eth1'})
+
+    def _marked(self, pending, report, plan, applied, renamed=None):
+        store = {'interfaces': {}, 'hardware': {}, 'pending': pending}
+        if renamed:
+            store['renamed'] = renamed
+        resolver.mark_renamed(store, report, set(plan.values()), applied)
+        return store.get('renamed', {})
+
+    def test_the_boot_records_what_it_renamed(self):
+        # eth23: renamed here; eth24: udev had named it already; eth25: its
+        # hardware is absent; eth26: refused or failed, so not renamed
+        renamed = self._marked(
+            {'eth1': 'eth23', 'eth2': 'eth24', 'eth3': 'eth25',
+             'eth4': 'eth26'},
+            {'matched': {'eth23': 'm1', 'eth24': 'm2', 'eth26': 'm4'}},
+            {'eth1': 'eth23', 'eth4': 'eth26'}, {'eth1': 'eth23'})
+        self.assertEqual(renamed, {'eth1': 'eth23', 'eth2': 'eth24',
+                                   'eth3': 'eth25'})
+
+    def test_half_a_swap_which_failed_is_not_recorded(self):
+        renamed = self._marked(
+            {'eth1': 'eth2', 'eth2': 'eth1'},
+            {'matched': {'eth1': 'm2', 'eth2': 'm1'}},
+            {'eth1': 'eth2', 'eth2': 'eth1'}, {'eth2': 'eth1'})
+        self.assertEqual(renamed, {'eth2': 'eth1'})
+
+    def test_an_earlier_record_is_kept(self):
+        renamed = self._marked({'eth1': 'eth23'}, {'matched': {'eth23': 'm'}},
+                               {}, {}, renamed={'eth1': 'eth23'})
+        self.assertEqual(renamed, {'eth1': 'eth23'})
+
+    def test_nothing_is_held_without_a_rename(self):
+        allowed, held = resolver.hold_pending_renames(
+            {'eth5': 'eth6'}, {'interfaces': {}, 'hardware': {}})
+        self.assertEqual(allowed, {'eth5': 'eth6'})
+        self.assertEqual(held, {})
 
 
 class TestBootOrdering(unittest.TestCase):
