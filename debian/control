@@ -446,7 +446,6 @@ Depends:
   exfatprogs,
   fancontrol,
   grepcidr,
-  haveged,
   htop,
   iftop,
   iotop,
