@@ -446,6 +446,34 @@ class TestContainer(VyOSUnitTestSHIM.TestCase):
                 str(ip_interface(prefix).ip + ii),
             )
 
+    def test_podman_default_subnet(self):
+        # 10.88.0.0/16 is podman's stock default network
+        prefix = '10.88.1.0/24'
+        reserved = '198.19.255.252/30'
+        net_name = 'NET01'
+        name = 'podman-default'
+        address = str(ip_interface(prefix).ip + 2)
+
+        self.cli_set(base_path + ['network', net_name, 'prefix', reserved])
+        self.cli_set(base_path + ['name', name, 'image', busybox_image])
+        self.cli_set(base_path + ['name', name, 'stop-timeout', '1'])
+        self.cli_set(base_path + ['name', name, 'network', net_name])
+
+        # verify() - prefix overlaps the subnet reserved for podman
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+
+        self.cli_delete(base_path + ['network', net_name, 'prefix', reserved])
+        self.cli_set(base_path + ['network', net_name, 'prefix', prefix])
+        self.cli_set(base_path + ['name', name, 'network', net_name, 'address', address])
+        self.cli_commit()
+
+        n = cmd_to_json(['network', 'inspect', net_name])
+        self.assertEqual(n['subnets'][0]['subnet'], prefix)
+
+        c = cmd_to_json(['container', 'inspect', name])
+        self.assertEqual(c['NetworkSettings']['Networks'][net_name]['IPAddress'], address)
+
     def test_ipv6_network(self):
         prefix = '2001:db8::/64'
         base_name = 'ipv6'

@@ -53,6 +53,11 @@ config_containers = '/etc/containers/containers.conf'
 config_registry = '/etc/containers/registries.conf'
 config_storage = '/etc/containers/storage.conf'
 quadlet_unit_path = '/run/containers/systemd'
+# Subnet of podman's built-in default network (stock: 10.88.0.0/16, T9847).
+# VyOS never attaches a container to it, but podman refuses to create any
+# network overlapping it, so it is moved to the last /30 of 198.18.0.0/15,
+# reserved for benchmarking by RFC 2544 and unlikely in a production config.
+podman_default_subnet = '198.19.255.252/30'
 
 
 def _cmdl(command):
@@ -318,6 +323,9 @@ def verify(container):
 
             for prefix in network_config['prefix']:
                 if is_ipv4(prefix):
+                    if ip_network(prefix).overlaps(ip_network(podman_default_subnet)):
+                        raise ConfigError(f'Prefix "{prefix}" of network "{network}" overlaps '
+                                          f'"{podman_default_subnet}" reserved for podman!')
                     net_dict['ipv4_pfx_len'] += 1
                     net_dict['ipv4_prefix'] = prefix
                 elif is_ipv6(prefix):
@@ -637,7 +645,8 @@ def generate(container):
                 os.unlink(file)
         return None
 
-    render(config_containers, 'container/containers.conf.j2', container)
+    render(config_containers, 'container/containers.conf.j2',
+           container | {'podman_default_subnet': podman_default_subnet})
     render(config_registry, 'container/registries.conf.j2', container)
     render(config_storage, 'container/storage.conf.j2', container)
 
