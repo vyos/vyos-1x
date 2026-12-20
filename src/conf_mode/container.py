@@ -18,6 +18,7 @@ from decimal import Decimal
 from ipaddress import ip_address
 from ipaddress import ip_network
 from itertools import combinations
+from time import time
 
 import psutil
 from vyos.base import Warning
@@ -35,6 +36,7 @@ from vyos.utils.configfs import add_cli_node
 from vyos.utils.cpu import get_core_count
 from vyos.utils.dict import dict_search
 from vyos.utils.process import cmdl
+from vyos.utils.process import rc_cmd
 from vyos.utils.process import run
 from vyos.utils.network import gen_mac
 from vyos.utils.network import get_host_identity
@@ -715,7 +717,20 @@ def apply(container):
                 continue
 
             if 'container_restart' in container and name in container['container_restart']:
-                cmdl(['systemctl', 'restart', f'vyos-container-{name}'])
+                since = int(time())
+                try:
+                    cmdl(['systemctl', 'restart', f'vyos-container-{name}'])
+                except OSError:
+                    # The cause is often logged by the network unit the
+                    # container depends on, not by the container unit itself
+                    units = [f'vyos-container-{name}']
+                    units += [f'vyos-{n}-network' for n in container_config.get('network', {})]
+                    journal = ['journalctl', '--no-pager', '--quiet', '--output=cat',
+                               '--lines=20', f'--since=@{since}']
+                    for unit in units:
+                        journal += ['--unit', unit]
+                    _, log = rc_cmd(journal)
+                    raise ConfigError(f'Container "{name}" failed to start:\n{log}')
 
     # Re-Start network and assign it to given VRF if requested.
     restart_network(container)
