@@ -17,6 +17,7 @@ import os
 from decimal import Decimal
 from ipaddress import ip_address
 from ipaddress import ip_network
+from itertools import combinations
 
 import psutil
 from vyos.base import Warning
@@ -314,6 +315,7 @@ def verify(container):
 
     # Add new network
     if 'network' in container:
+        all_prefixes = []
         for network, network_config in container['network'].items():
             net_dict = {'ipv4_pfx_len': 0, 'ipv6_pfx_len': 0, 'ipv4_gateway_len': 0, 'ipv6_gateway_len': 0}
 
@@ -321,7 +323,9 @@ def verify(container):
             if 'prefix' not in network_config:
                 raise ConfigError(f'prefix for network "{network}" must be defined!')
 
+            is_bridge = dict_search('type.macvlan', network_config) is None
             for prefix in network_config['prefix']:
+                all_prefixes.append((network, ip_network(prefix), is_bridge))
                 if is_ipv4(prefix):
                     if ip_network(prefix).overlaps(ip_network(podman_default_subnet)):
                         raise ConfigError(f'Prefix "{prefix}" of network "{network}" overlaps '
@@ -374,6 +378,13 @@ def verify(container):
 
             # Verify VRF exists
             verify_vrf(network_config)
+
+        # podman refuses to create a bridge network overlapping a network it
+        # already knows; overlapping macvlan networks are left alone
+        for (net_a, pfx_a, bridge_a), (net_b, pfx_b, bridge_b) in combinations(all_prefixes, 2):
+            if net_a != net_b and (bridge_a or bridge_b) and pfx_a.overlaps(pfx_b):
+                raise ConfigError(f'Prefix "{pfx_a}" of network "{net_a}" overlaps '
+                                  f'prefix "{pfx_b}" of network "{net_b}"!')
 
     # A network attached to a container cannot be deleted
     if {'network_remove', 'name'} <= set(container):

@@ -474,6 +474,37 @@ class TestContainer(VyOSUnitTestSHIM.TestCase):
         c = cmd_to_json(['container', 'inspect', name])
         self.assertEqual(c['NetworkSettings']['Networks'][net_name]['IPAddress'], address)
 
+    def test_network_overlap(self):
+        # Bridge networks must not overlap any other network
+        self.cli_set(base_path + ['network', 'bridge1', 'prefix', '192.0.2.0/24'])
+        self.cli_set(base_path + ['network', 'bridge2', 'prefix', '192.0.2.128/25'])
+
+        # verify() - overlapping bridge networks
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+
+        self.cli_delete(base_path + ['network', 'bridge2'])
+        self.cli_set(base_path + ['network', 'macvlan1', 'prefix', '192.0.2.0/24'])
+        self.cli_set(base_path + ['network', 'macvlan1', 'type', 'macvlan', 'parent', 'eth0'])
+        self.cli_set(base_path + ['network', 'macvlan1', 'type', 'macvlan', 'mode', 'bridge'])
+
+        # verify() - bridge network overlaps a macvlan network
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+
+        # Overlapping macvlan networks are accepted
+        self.cli_delete(base_path + ['network', 'bridge1'])
+        self.cli_set(base_path + ['network', 'macvlan2', 'prefix', '192.0.2.0/25'])
+        self.cli_set(base_path + ['network', 'macvlan2', 'type', 'macvlan', 'parent', 'eth0'])
+        self.cli_set(base_path + ['network', 'macvlan2', 'type', 'macvlan', 'mode', 'bridge'])
+        self.cli_commit()
+
+        # Force-start the network quadlets, as not mapped to containers
+        for network in ['macvlan1', 'macvlan2']:
+            cmdl(['systemctl', 'start', f'vyos-{network}-network.service'], sudo=True)
+            n = cmd_to_json(['network', 'inspect', network])
+            self.assertEqual(n['driver'], 'macvlan')
+
     def test_ipv6_network(self):
         prefix = '2001:db8::/64'
         base_name = 'ipv6'
