@@ -958,10 +958,10 @@ def kea_high_availability_json(config):
     data = {
         'this-server-name': os.uname()[1],
         'mode': ha_mode,
-        'heartbeat-delay': 10000,
-        'max-response-delay': 60000,
-        'max-ack-delay': 5000,
-        'max-unacked-clients': 10,
+        'heartbeat-delay': int(config['heartbeat_delay']),
+        'max-response-delay': int(config['max_response_delay']),
+        'max-ack-delay': int(config['max_ack_delay']),
+        'max-unacked-clients': int(config['max_unacked_clients']),
         'peers': [
             {
                 'name': os.uname()[1],

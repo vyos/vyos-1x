@@ -295,6 +295,62 @@
         <constraintErrorMessage>Invalid DHCP high availability peer status</constraintErrorMessage>
       </properties>
     </leafNode>
+    <leafNode name="heartbeat-delay">
+      <properties>
+        <help>Interval between heartbeats sent to the high availability peer</help>
+        <valueHelp>
+          <format>u32:1-65535</format>
+          <description>Heartbeat interval in milliseconds</description>
+        </valueHelp>
+        <constraint>
+          <validator name="numeric" argument="--range 1-65535"/>
+        </constraint>
+      </properties>
+      <defaultValue>10000</defaultValue>
+    </leafNode>
+    <leafNode name="max-response-delay">
+      <properties>
+        <help>Time without peer response before communication is considered interrupted</help>
+        <valueHelp>
+          <format>u32:0-65535</format>
+          <description>Maximum response delay in milliseconds</description>
+        </valueHelp>
+        <constraint>
+          <validator name="numeric" argument="--range 0-65535"/>
+        </constraint>
+      </properties>
+      <defaultValue>60000</defaultValue>
+    </leafNode>
+    <leafNode name="max-ack-delay">
+      <properties>
+        <help>Client wait time (DHCP secs field) after which it is considered unacked</help>
+        <valueHelp>
+          <format>u32:0-65535</format>
+          <description>Maximum acknowledgement delay in milliseconds</description>
+        </valueHelp>
+        <constraint>
+          <validator name="numeric" argument="--range 0-65535"/>
+        </constraint>
+      </properties>
+      <defaultValue>5000</defaultValue>
+    </leafNode>
+    <leafNode name="max-unacked-clients">
+      <properties>
+        <help>Number of unacked clients to exceed before the peer is considered down</help>
+        <valueHelp>
+          <format>u32:0</format>
+          <description>Transition to partner-down without waiting for unacked clients</description>
+        </valueHelp>
+        <valueHelp>
+          <format>u32:1-4294967295</format>
+          <description>Number of unacked clients</description>
+        </valueHelp>
+        <constraint>
+          <validator name="numeric" argument="--range 0-4294967295"/>
+        </constraint>
+      </properties>
+      <defaultValue>0</defaultValue>
+    </leafNode>
     #include <include/pki/ca-certificate.xml.i>
     #include <include/pki/certificate.xml.i>
   </children>
