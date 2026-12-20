@@ -188,7 +188,8 @@ def get_secure_boot_signatures(image: str='/boot/vmlinuz') -> list:
     """
     Return the Authenticode signatures of the given EFI binary or Linux Kernel
     image. Every signature is a list of its certificates, each a dictionary
-    with the keys "issuer" and "subject". Returns an empty list if the image
+    with the keys "issuer" and "subject", ordered signing certificate first
+    followed by its issuers up the chain. Returns an empty list if the image
     is unsigned or the signatures could not be read.
     """
     from vyos.utils.process import cmdl
@@ -198,21 +199,35 @@ def get_secure_boot_signatures(image: str='/boot/vmlinuz') -> list:
         return []
 
     signatures = []
+    signer_issuers = []
     subject = None
-    in_certificates = False
+    section = None
     for line in tmp.splitlines():
         line = line.strip()
         if line.startswith('signature '):
-            in_certificates = False
+            section = None
             signatures.append([])
-        elif line == 'image signature certificates:':
-            in_certificates = True
-        elif in_certificates and line.startswith('- subject:'):
+            signer_issuers.append(None)
+        elif line.startswith('image signature '):
+            section = line
+        elif section == 'image signature issuers:' and line.startswith('- ') and signatures:
+            signer_issuers[-1] = line.removeprefix('- ').strip()
+        elif section == 'image signature certificates:' and line.startswith('- subject:'):
             subject = line.removeprefix('- subject:').strip()
-        elif in_certificates and line.startswith('issuer:') and subject and signatures:
+        elif section == 'image signature certificates:' and line.startswith('issuer:') and subject and signatures:
             issuer = line.removeprefix('issuer:').strip()
             signatures[-1].append({'issuer': issuer, 'subject': subject})
             subject = None
+
+    # PKCS#7 does not define an order of the embedded certificates. Start with
+    # the signer, issued by the SignerInfo issuer, and walk up its issuers.
+    for index, certificates in enumerate(signatures):
+        chain = []
+        cert = next((c for c in certificates if c['issuer'] == signer_issuers[index]), None)
+        while cert and cert not in chain:
+            chain.append(cert)
+            cert = next((c for c in certificates if c['subject'] == cert['issuer']), None)
+        signatures[index] = chain + [c for c in certificates if c not in chain]
 
     return [signature for signature in signatures if signature]
 

@@ -145,9 +145,11 @@ def _get_formatted_detail(detail):
         elif not component['signatures']:
             rows.append([name, path, 'not signed'])
         for signature in component['signatures']:
-            # The first certificate is the signer, its issuer the trusted CA
-            rows.append([name, path, _common_name(signature[0]['issuer'])])
+            # Signing certificate first, then every issuer up to the root CA
+            rows.append([name, path, _common_name(signature[0]['subject'])])
             name = path = ''
+            for cert in signature:
+                rows.append(['', '', f'-> {_common_name(cert["issuer"])}'])
     return tabulate(rows, headers=['Component', 'Path', 'Signed by'],
                     tablefmt='simple', disable_numparse=True)
 
