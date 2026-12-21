@@ -68,6 +68,7 @@ from vyos.vpp.config_verify import (
     verify_vpp_buffers,
     verify_vpp_mac_change_supported,
 )
+from vyos.vpp.config_resource_checks import capacity
 from vyos.vpp.config_resource_checks import memory
 from vyos.vpp.config_resource_checks.resource_defaults import default_resource_map
 from vyos.vpp.config_filter import iface_filter_eth
@@ -242,16 +243,31 @@ def _configure_vpp_cpu_settings(config: dict):
             )
 
 
-def _normalize_buffers(config: dict):
-    """Replace 'auto' buffers_per_numa with calculated value"""
-    if (
-        config['settings']['resource_allocation']['buffers']['buffers_per_numa']
-        == 'auto'
-    ):
+def _normalize_buffers(config: dict, lcp_taps: int = 0, quiet: bool = False):
+    """Replace 'auto' buffers_per_numa with calculated value
+
+    The pool also covers the linux-cp kernel taps configured now (exact fit,
+    no room is reserved for taps added later while VPP runs).
+    """
+    buffers_config = config['settings']['resource_allocation']['buffers']
+    if buffers_config['buffers_per_numa'] != 'auto':
+        return
+
+    buffers = memory.buffers_required(config['settings'], lcp_taps=lcp_taps)
+    buffers_config['buffers_per_numa'] = str(buffers)
+
+    # Counting the taps needs more HugePages than earlier VyOS versions did.
+    # VPP must keep starting: fall back to the old size if the HugePages
+    # reserved on this system are not enough.
+    if lcp_taps and not memory.hugepages_sufficient(config['settings']):
         buffers = memory.buffers_required(config['settings'])
-        config['settings']['resource_allocation']['buffers']['buffers_per_numa'] = str(
-            buffers
-        )
+        buffers_config['buffers_per_numa'] = str(buffers)
+        if not quiet:
+            Warning(
+                'Not enough HugePages for VPP buffers of the linux-cp kernel taps. '
+                f'Starting with {buffers} buffers per NUMA node; '
+                'interfaces with a kernel tap may run out of buffers.'
+            )
 
 
 def _set_no_multi_seg(config: dict):
@@ -451,8 +467,12 @@ def get_config(config=None):
             **effective_config.kwargs, recursive=True
         )
         effective_config = config_dict_merge(default_values_effective, effective_config)
-        # Buffer normalization (auto → computed)
-        _normalize_buffers(effective_config)
+        # 'auto' buffers as they were computed when VPP started
+        _normalize_buffers(
+            effective_config,
+            capacity.ResourceCounts.from_config(conf, effective=True).lcp_taps,
+            quiet=True,
+        )
         for iface_config in effective_config['settings']['interface'].values():
             iface_config['driver'] = 'dpdk'
         config['effective'] = effective_config
@@ -593,8 +613,19 @@ def get_config(config=None):
         # multi-seg so Jumbo frames still work.
         _set_no_multi_seg(config)
 
-        # Buffer normalization (auto → computed)
-        _normalize_buffers(config)
+        # Count the objects using VPP resources once: for buffer sizing and
+        # for the startup resource check (cached for the whole commit)
+        candidate_counts = capacity.ResourceCounts.from_config(conf)
+
+        # Buffer normalization (auto -> computed, taps included)
+        _normalize_buffers(config, candidate_counts.lcp_taps)
+
+        # Everything the startup check needs, collected before VPP restarts.
+        # None when 'vpp settings resource-check disable' is set.
+        config['resource_check'] = capacity.ResourceCheck.for_startup(
+            conf, config['settings'], candidate_counts
+        )
+
         # Configure VPP main-core and workers 'cpu-cores' settings
         _configure_vpp_cpu_settings(config)
 
@@ -803,6 +834,20 @@ def verify(config):
                 raise ConfigError(
                     f'RX mode {rx_mode} is not supported for interface {iface}'
                 )
+
+    thresholds = capacity.Thresholds.from_settings(config['settings'])
+    if not thresholds.disabled:
+        if thresholds.warning >= thresholds.error:
+            raise ConfigError(
+                'Resource check warning threshold '
+                f'({thresholds.warning}%) must be lower than the error threshold '
+                f'({thresholds.error}%)'
+            )
+
+    # Main heap, stats segment, buffers and kernel tap memory needed by the
+    # whole configuration, against what VPP will be started with
+    if config.get('resource_check'):
+        config['resource_check'].verify()
 
     verify_routes_count(config['settings'])
 
@@ -1141,6 +1186,15 @@ def apply(config):
                 )
 
             vpp_control = VPPControl()
+
+            # A fresh VPP holds no memory of deleted features: start an empty
+            # record. The post-commit hook adds what this commit applied.
+            capacity.HeldResources.reset()
+
+            # The startup check covered the whole commit: config scripts that
+            # run after this restart skip their runtime checks
+            if config.get('resource_check'):
+                config['resource_check'].vpp_restarted()
 
             # preconfigure LCP plugin
             step = 'configure LCP'

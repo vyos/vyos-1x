@@ -544,6 +544,8 @@ REPORTS: dict[str, tuple[BaseSpec]] = {
         CommandSpec('', 'vppctl show mpls fib'),
         CommandSpec('', 'vppctl show mpls tunnel'),
         CommandSpec('', 'vppctl show trace'),
+        CommandSpec('VPP status', op('show vpp status')),
+        CommandSpec('VPP resource usage', op('show vpp status resources')),
     ),
     'kernel-dump': (
         CommandSpec('Kdump status and configuration', op('show system kdump')),

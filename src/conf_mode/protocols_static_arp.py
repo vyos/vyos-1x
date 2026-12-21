@@ -15,9 +15,12 @@
 from sys import exit
 
 from vyos.config import Config
+from vyos.configdict import is_node_changed
 from vyos.configdict import node_changed
 from vyos.utils.process import call
 from vyos import ConfigError
+from vyos.vpp.config_resource_checks.capacity import ResourceCheck
+from vyos.vpp.config_resource_checks.capacity import is_vpp_interface
 from vyos import airbag
 airbag.enable()
 
@@ -43,10 +46,24 @@ def get_config(config=None):
             arp.setdefault('interface', {}).setdefault(interface, {})
             arp['interface'][interface].update({'address_old': tmp})
 
+    # VPP resources this change takes without restarting VPP. Only entries
+    # changed on VPP interfaces take any. Without such a change this script
+    # has nothing to check, also when it runs as a dependent of an interface
+    has_changed_vpp_interface = False
+    for interface in interfaces:
+        changed = is_node_changed(conf, base + ['interface', interface])
+        if changed and is_vpp_interface(conf, interface):
+            has_changed_vpp_interface = True
+            break
+
+    if has_changed_vpp_interface:
+        arp['vpp_resource_check'] = ResourceCheck.for_runtime(conf)
+
     return arp
 
 def verify(arp):
-    pass
+    if arp.get('vpp_resource_check'):
+        arp['vpp_resource_check'].verify()
 
 def generate(arp):
     pass

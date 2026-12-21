@@ -61,6 +61,8 @@ from vyos.vpp.control_vpp import VPPControl
 from vyos.vpp import status as vpp_status
 from vyos.vpp.state_check.interfaces import check_interfaces
 from vyos import ConfigError
+from vyos.vpp.config_resource_checks.capacity import ResourceCheck
+from vyos.vpp.config_resource_checks.capacity import is_vpp_interface
 from vyos import airbag
 airbag.enable()
 
@@ -343,9 +345,16 @@ def get_config(config=None):
     # reconfigure VPP only when it actually flips. An initial dependency is
     # used because a normal ethernet -> vpp one would cycle with the existing
     # vpp -> ethernet dependency.
-    if vpp_config and is_node_changed(conf, base + [ifname, 'mtu']):
-        if _vpp_no_multi_seg_change(conf):
-            set_dependents_initial('vpp', conf)
+    mtu_changed = is_node_changed(conf, base + [ifname, 'mtu'])
+    if vpp_config and mtu_changed and _vpp_no_multi_seg_change(conf):
+        set_dependents_initial('vpp', conf)
+        # VPP restarts while this script applies its change: check the whole
+        # candidate against the startup limits before that
+        ethernet['vpp_resource_check'] = ResourceCheck.for_restart(conf)
+    elif is_vpp_interface(conf, ifname):
+        # VPP resources this change takes. A port that VPP does not use takes
+        # none: other parts of the commit must not refuse it
+        ethernet['vpp_resource_check'] = ResourceCheck.for_runtime(conf)
 
     return ethernet
 
@@ -582,6 +591,10 @@ def verify(ethernet):
         verify_bond_member(ethernet, ethtool)
     else:
         verify_ethernet(ethernet, ethtool)
+
+    # VPP resources this change takes (runtime headroom check)
+    if ethernet.get('vpp_resource_check'):
+        ethernet['vpp_resource_check'].verify()
 
 
 def verify_bond_member(ethernet: dict, ethtool: Ethtool) -> None:

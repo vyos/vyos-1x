@@ -69,6 +69,14 @@ class ConfigError(Exception):
         # Call the base class constructor with the parameters it needs
         super().__init__(message)
 
+
+class ResourceCheckError(ConfigError):
+    """
+    A config script refused its part of a commit because of the resources the
+    commit needs as a whole, not because that part is invalid
+    """
+
+
 class MigrationError(Exception):
     def __init__(self, message):
         # Reformat the message and trim it to 72 characters in length

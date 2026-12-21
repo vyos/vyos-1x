@@ -317,14 +317,17 @@ def process_call_data(
 
     # Only a failed FRR script must block the shared FRR render: its rejected
     # config is still in the session tree. Other nodes failing must not keep
-    # the committed routing config out of FRR.
+    # the committed routing config out of FRR. Nor must a resource check: it
+    # refuses a valid part of the commit before anything is applied, and the
+    # stable config rendered below does not contain that part.
     if not success:
         # restore effective paths in auxiliary config for use by, e.g.,
         # call_frr_render
         config_manager.update_stable_config(script_name, tag_value, args)
 
         module = config_manager.components[script_name].module
-        if hasattr(module, 'get_frrender_dict'):
+        has_frrender_dict = hasattr(module, 'get_frrender_dict')
+        if has_frrender_dict and not config_manager.resource_refused:
             config.frr_commit_failed = True
 
     if last:

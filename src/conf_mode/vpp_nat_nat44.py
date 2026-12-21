@@ -17,13 +17,18 @@
 import ipaddress
 
 from vyos import ConfigError
+from vyos.base import Warning
+from vyos.vpp.config_resource_checks import cost_model
+from vyos.vpp.config_resource_checks.capacity import ResourceCheck
 
 from vyos.configdiff import Diff
 from vyos.configdict import node_changed
 from vyos.config import Config, config_dict_merge
+from vyos.utils.convert import bytes_to_human
 from vyos.utils.network import get_interface_address
 
 from vyos.vpp.utils import cli_ifaces_list
+from vyos.vpp.utils import human_memory_to_bytes
 from vyos.vpp.utils import vpp_iface_name_transform
 from vyos.vpp.nat.nat44 import Nat44
 from vyos.vpp.control_vpp import VPPControl
@@ -131,6 +136,22 @@ def get_config(config=None) -> dict:
         no_tag_node_value_mangle=True,
     )
 
+    # Main heap and workers, to check a new session-limit against
+    old_session_limit = effective_config.get('session_limit')
+    if config['session_limit'] != (
+        old_session_limit or default_values['session_limit']
+    ):
+        config['vpp_settings'] = conf.get_config_dict(
+            ['vpp', 'settings'],
+            key_mangling=('-', '_'),
+            get_first_key=True,
+            no_tag_node_value_mangle=True,
+            with_recursive_defaults=True,
+        )
+
+    # VPP resources this change takes without restarting VPP
+    config['vpp_resource_check'] = ResourceCheck.for_runtime(conf)
+
     return config
 
 
@@ -152,6 +173,39 @@ def convert_range_to_list_ips(address_range) -> list:
         ]
     else:
         return [address_range]
+
+
+def verify_session_limit(config):
+    """
+    Warn if the sessions a new session-limit allows do not fit the VPP main
+    heap. VPP only stores the limit now: traffic takes the memory later, and
+    VPP aborts if there is not enough. Only VPP itself and NAT44 are counted:
+    other features leave less for the sessions.
+    """
+
+    # Only set when the limit changes
+    settings = config.get('vpp_settings')
+    if not settings or 'disable' in settings['resource_check']:
+        return
+
+    resource_allocation = settings['resource_allocation']
+    main_heap = human_memory_to_bytes(resource_allocation['memory']['main_heap_size'])
+    workers = int(resource_allocation['cpu_cores']) - 1
+    session_limit = int(config['session_limit'])
+
+    required = cost_model.nat44_sessions_heap(session_limit, workers)
+    required += cost_model.value_at(cost_model.BASE['heap'], workers)
+    required += cost_model.value_at(cost_model.FEATURES['nat44']['heap'], workers)
+
+    if required > main_heap:
+        Warning(
+            f'NAT44 session-limit {session_limit} needs up to '
+            f'{bytes_to_human(int(required))} of VPP main heap when all sessions '
+            f'are in use, but main-heap-size is {bytes_to_human(main_heap)}. '
+            'VPP will crash if traffic creates that many sessions. Lower '
+            '"vpp nat nat44 session-limit" or increase "vpp settings '
+            'resource-allocation memory main-heap-size".'
+        )
 
 
 def verify(config):
@@ -364,6 +418,12 @@ def verify(config):
                 raise ConfigError(
                     f'Protocol and local-port must either both be specified or both omitted for exclude rule {rule}'
                 )
+
+    # VPP resources this change takes (runtime headroom check)
+    if config.get('vpp_resource_check'):
+        config['vpp_resource_check'].verify()
+
+    verify_session_limit(config)
 
 
 def generate(config):

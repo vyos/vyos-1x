@@ -371,3 +371,26 @@ def wrap_op(cmd: str) -> str:
     """Returns a command with the VyOS operational mode wrapper."""
 
     return f'/opt/vyatta/bin/vyatta-op-cmd-wrapper {cmd}'
+
+
+def read_proc_stat(pid) -> tuple:
+    """Read a process's /proc stat entry and return its fields as a tuple"""
+
+    stat_file = f'/proc/{pid}/stat'
+
+    try:
+        with open(stat_file) as file:
+            data = file.read().strip()
+    except FileNotFoundError:
+        return tuple()
+
+    open_paren = data.find('(')
+    close_paren = data.rfind(')')
+
+    result = (
+        None,  # Preserve the first field for starting with PID at index 1
+        data[: open_paren - 1],
+        data[open_paren + 1 : close_paren],
+        *data[close_paren + 2 :].split(),
+    )
+    return tuple(result)

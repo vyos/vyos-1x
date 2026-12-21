@@ -35,6 +35,7 @@ from vyos.dependentverify import concatenate_vif
 
 from vyos.utils.system import load_as_module
 from vyos.defaults import directories
+from vyos.base import ResourceCheckError
 from vyos.base import Warning as Warn
 from vyos import ConfigError
 
@@ -81,6 +82,9 @@ class ConfigManager:
         self.session_config: ConfigTree = None
         self.stable_config = None
         self.diff_tree: DiffTree = None
+
+        # verify() of the current script failed with a ResourceCheckError
+        self.resource_refused = False
 
         self.components = self.init_components()
 
@@ -321,6 +325,8 @@ class ConfigManager:
     #
 
     def get_config(self, script_name: str, args: list) -> ConfigDict:
+        self.resource_refused = False
+
         component = self.components[script_name]
         mod = component.module
         mod.argv = args
@@ -342,7 +348,11 @@ class ConfigManager:
         if warnings := component.rdep_warning:
             Warn('\n'.join(warnings))
 
-        mod.verify(config_dict)
+        try:
+            mod.verify(config_dict)
+        except ResourceCheckError:
+            self.resource_refused = True
+            raise
 
     def generate(self, script_name: str, config_dict: ConfigDict) -> None:
         component = self.components[script_name]
