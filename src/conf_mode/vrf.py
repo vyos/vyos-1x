@@ -37,6 +37,7 @@ from vyos.utils.process import cmdl
 from vyos.utils.process import popen
 from vyos.utils.system import sysctl_write
 from vyos import ConfigError
+from vyos.vpp.config_resource_checks.capacity import ResourceCheck
 from vyos import airbag
 airbag.enable()
 
@@ -200,6 +201,9 @@ def get_config(config=None):
     # We need to merge the FRR rendering dict into the VRF dict
     # this is required to get the route-map information to FRR
     vrf.update({'frr_dict' : get_frrender_dict(conf)})
+    # VPP resources this change takes without restarting VPP
+    vrf['vpp_resource_check'] = ResourceCheck.for_runtime(conf)
+
     return vrf
 
 def verify(vrf):
@@ -263,6 +267,10 @@ def verify(vrf):
                 for protocol, protocol_options in tmp.items():
                     if 'route_map' in protocol_options:
                         verify_route_map(protocol_options['route_map'], vrf['frr_dict'])
+
+    # VPP resources this change takes (runtime headroom check)
+    if vrf.get('vpp_resource_check'):
+        vrf['vpp_resource_check'].verify()
 
     return None
 

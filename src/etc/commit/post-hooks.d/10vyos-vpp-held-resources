@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+#
+# Copyright (C) VyOS Inc.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License version 2 or later as
+# published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+# After every commit, add the sticky VPP features of the running
+# configuration (ACL, IPFIX, bridge, xconnect, sFlow, VRF) to the record of
+# memory the running VPP holds (HeldResources). The running configuration
+# holds only what the commit applied: parts of a commit that failed are not
+# recorded.
+
+import os
+
+# Without VPP there is nothing to record; do not pay for the imports below
+STATS_SOCKET = '/run/vpp/stats.sock'
+
+
+def main():
+    if not os.path.exists(STATS_SOCKET):
+        return
+
+    from vyos.config import Config
+    from vyos.vpp.config_resource_checks.capacity import HeldResources
+
+    HeldResources.record_running(Config())
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception:
+        # A hook must never fail a commit; the next runtime check records
+        # the running configuration as well
+        from vyos.logger import syslog
+
+        syslog.exception('VPP held resources: cannot record the running configuration')

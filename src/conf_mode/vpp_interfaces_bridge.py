@@ -17,6 +17,7 @@
 from vyos.config import Config
 from vyos.configdict import get_interface_dict
 from vyos import ConfigError
+from vyos.vpp.config_resource_checks.capacity import ResourceCheck
 from vyos.utils.process import is_systemd_service_active
 
 from vyos.ifconfig.vpp import VPPBridgeInterface
@@ -90,6 +91,9 @@ def get_config(config=None) -> dict:
         no_tag_node_value_mangle=True,
     )
 
+    # VPP resources this change takes without restarting VPP
+    config['vpp_resource_check'] = ResourceCheck.for_runtime(conf)
+
     return config
 
 
@@ -153,6 +157,10 @@ def verify(config):
                         f'GRE interface "{member}" in bridge must have tunnel-type "teb". '
                         f'Current tunnel-type is "{gre_config.get("tunnel_type")}".'
                     )
+
+    # VPP resources this change takes (runtime headroom check)
+    if config.get('vpp_resource_check'):
+        config['vpp_resource_check'].verify()
 
 
 def generate(config):

@@ -9,6 +9,14 @@
               <help>Show VPP status</help>
             </properties>
             <command>sudo ${vyos_op_scripts_dir}/vpp.py show_status</command>
+            <children>
+              <node name="resources">
+                <properties>
+                  <help>Show VPP resource limits, current use and room for more objects</help>
+                </properties>
+                <command>sudo ${vyos_op_scripts_dir}/vpp.py show_status_resources</command>
+              </node>
+            </children>
           </node>
         </children>
       </node>

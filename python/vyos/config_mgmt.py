@@ -56,6 +56,7 @@ from vyos.component_version import add_system_version_string
 from vyos.utils.file import file_compare
 from vyos.utils.file import write_file
 from vyos.defaults import vpp_failure_handler_marker
+from vyos.defaults import commit_confirm_revert_marker
 
 SAVE_CONFIG = '/usr/libexec/vyos/vyos-save-config.py'
 config_json = '/run/vyatta/config/config.json'
@@ -341,7 +342,12 @@ Proceed ?"""
         os.system('wall -n ' + message)
 
         mask = os.umask(0o002)
-        session = ConfigSession(os.getpid(), app='config-mgmt')
+        pid = os.getpid()
+        session = ConfigSession(pid, app='config-mgmt')
+
+        # This commit restores the last confirmed configuration: config
+        # scripts must not refuse it (see vyos.vpp.config_resource_checks)
+        write_file(commit_confirm_revert_marker, str(pid))
 
         try:
             if session.vyconf_backend():
@@ -353,6 +359,7 @@ Proceed ?"""
         except ConfigSessionError as e:
             raise ConfigMgmtError(e) from e
         finally:
+            Path(commit_confirm_revert_marker).unlink(missing_ok=True)
             os.umask(mask)
             del session
 

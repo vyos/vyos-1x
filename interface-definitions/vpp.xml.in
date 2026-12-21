@@ -187,6 +187,52 @@
           <help>VPP settings</help>
         </properties>
         <children>
+          <node name="resource-check">
+            <properties>
+              <help>Checks of VPP main heap, stats segment, buffers and kernel tap memory before a commit</help>
+            </properties>
+            <children>
+              <leafNode name="disable">
+                <properties>
+                  <help>Disable VPP resource checks</help>
+                  <valueless/>
+                </properties>
+              </leafNode>
+              <node name="threshold">
+                <properties>
+                  <help>Share of a VPP resource at which a commit is warned about or refused</help>
+                </properties>
+                <children>
+                  <leafNode name="warning">
+                    <properties>
+                      <help>Warn when a commit uses more than this share of a resource</help>
+                      <valueHelp>
+                        <format>u32:1-100</format>
+                        <description>Percent of the resource</description>
+                      </valueHelp>
+                      <constraint>
+                        <validator name="numeric" argument="--range 1-100"/>
+                      </constraint>
+                    </properties>
+                    <defaultValue>80</defaultValue>
+                  </leafNode>
+                  <leafNode name="error">
+                    <properties>
+                      <help>Refuse a commit that uses more than this share of a resource</help>
+                      <valueHelp>
+                        <format>u32:1-100</format>
+                        <description>Percent of the resource</description>
+                      </valueHelp>
+                      <constraint>
+                        <validator name="numeric" argument="--range 1-100"/>
+                      </constraint>
+                    </properties>
+                    <defaultValue>95</defaultValue>
+                  </leafNode>
+                </children>
+              </node>
+            </children>
+          </node>
           <node name="resource-allocation">
             <properties>
               <help>Resource allocation settings</help>

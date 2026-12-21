@@ -22,6 +22,7 @@ from tabulate import tabulate
 from vyos.utils.process import is_systemd_service_active
 from vyos.vpp import VPPControl
 from vyos.vpp import status as vpp_status
+from vyos.vpp.config_resource_checks.capacity import ResourceCheck
 from vyos.vpp.state_check import Mismatch
 from vyos.vpp.state_check import run_checks
 from vyos.vpp.utils import vpp_iface_name_transform
@@ -612,6 +613,19 @@ def _show_status_formatted(data: dict) -> str:
 def show_status(raw: bool):
     data = _get_status_raw()
     return data if raw else _show_status_formatted(data)
+
+
+@vyos.opmode.verify_cli_exists(['vpp'])
+def show_status_resources(raw: bool):
+    """Limits, current use and room for more objects of each VPP resource"""
+
+    conf = ConfigTreeQuery()
+    check = ResourceCheck.for_status(conf.config)
+    if not check:
+        raise vyos.opmode.UnconfiguredSubsystem('VPP is not configured')
+
+    data = check.status()
+    return data if raw else ResourceCheck.format_status(data)
 
 
 if __name__ == '__main__':

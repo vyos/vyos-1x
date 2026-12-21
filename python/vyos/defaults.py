@@ -137,3 +137,6 @@ wireguard_fwmark_pref = '1998'
 KDUMP_DEFAULT_MEMORY_AUTO = '1G-8G:512M,8G-64G:768M,64G-:1G'
 
 vpp_failure_handler_marker = '/run/vpp-failure-handler'
+
+# PID of the process reverting an unconfirmed 'commit-confirm' (soft revert)
+commit_confirm_revert_marker = '/run/vyos-commit-confirm-revert'
