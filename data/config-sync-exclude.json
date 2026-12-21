@@ -8,5 +8,10 @@
   "interfaces",
   "ethernet",
   "offload"
+ ],
+ [
+  "service",
+  "dhcp-server",
+  "high-availability"
  ]
 ]
