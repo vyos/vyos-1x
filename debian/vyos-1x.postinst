@@ -244,8 +244,9 @@ fi
 # Enable Cloud-init pre-configuration service
 systemctl enable vyos-config-cloud-init.service
 
-# Enable Podman API
-systemctl enable podman.service
+# Enable Podman API via socket activation only. Started at boot, the service
+# would probe storage before VyOS has configured it (T9817)
+systemctl enable podman.socket
 
 # Generate API GraphQL schema
 /usr/libexec/vyos/services/api/graphql/generate/generate_schema.py

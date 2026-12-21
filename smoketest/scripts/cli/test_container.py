@@ -73,6 +73,10 @@ class TestContainer(VyOSUnitTestSHIM.TestCase):
         # Ensure systemd units are removed
         units = glob.glob('/run/containers/systemd/vyos*')
         self.assertEqual(units, [])
+
+        # Storage location must remain known to any podman instance, see T9817
+        graphroot = directories['podman_storage']
+        self.assertIn(f'graphroot = "{graphroot}"', read_file(config_storage))
         # always forward to base class
         super().tearDown()
 
