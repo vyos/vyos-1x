@@ -33,7 +33,7 @@ class Mismatch:
     Examples:
         Mismatch(kind='interface', name='eth1.100', expected='up',
                  actual='down', reason='VPP admin state differs from configuration')
-        Mismatch(kind='interface', name='vppbond0', expected='lcp pair',
+        Mismatch(kind='interface', name='vppbond0', expected='present',
                  actual='missing', reason='LCP pair not found')
     """
 

@@ -2657,6 +2657,21 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         rc, _ = rc_cmd('sudo systemctl kill --signal SIGSEGV vpp.service')
         self.assertEqual(rc, 0)
 
+        # Reported as restarting while the handler runs
+        def handler_running():
+            _, state = rc_cmd(
+                'systemctl show --property ActiveState --value '
+                'vpp-failure-handler.service'
+            )
+            return state == 'activating'
+
+        self.assertTrue(wait_for(handler_running, interval=0.2, timeout=10))
+        out = self.op_mode(['show', 'vpp', 'status'])
+        # Still running after the command, so it ran during the command too
+        if handler_running():
+            self.assertIn('Process:       restarting', out)
+            self.assertIn('Configuration: restoring', out)
+
         # Wait up to 2 minutes for the handler. Restored once VPP runs under a
         # new PID and the oneshot handler has finished; MainPID is 0 while VPP
         # is down
@@ -2705,6 +2720,11 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         self.assertIn(f'tag {{{acl_name}}}', out)
         self.assertIn('applied inbound', out)
 
+        # Fully restored: reported as running and applied, nothing failed
+        out = self.op_mode(['show', 'vpp', 'status'])
+        self.assertIn('Process:       running', out)
+        self.assertIn('Configuration: applied', out)
+
         # Clean up what tearDown does not remove; the ACL goes too, as it
         # still references the VLAN
         self.cli_delete(pppoe_base)
@@ -2725,13 +2745,16 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         self.cli_set(loopback_path + ['vif', '10'])
         self.cli_commit()
 
-        # No false reports, a disabled vif included
-        self.assertIn('VPP status: ok', self.op_mode(show_status))
+        # No false reports, a disabled vif included. The process and the
+        # configuration are reported apart
+        out = self.op_mode(show_status)
+        self.assertIn('Process:       running', out)
+        self.assertIn('Configuration: applied', out)
 
         # VPP admin state changed by hand: a mismatch
         rc_cmd(f'sudo vppctl set interface state {vif_up} down')
         out = self.op_mode(show_status)
-        self.assertIn('VPP status: mismatch', out)
+        self.assertIn('Configuration: partially applied', out)
         self.assertRegex(
             out,
             rf'interface\s+{re.escape(vif_up)}\s+VPP admin state differs '
@@ -2739,12 +2762,12 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         )
         # Fixed by hand: shown as fixed at once
         rc_cmd(f'sudo vppctl set interface state {vif_up} up')
-        self.assertIn('VPP status: ok', self.op_mode(show_status))
+        self.assertIn('Configuration: applied', self.op_mode(show_status))
 
         # A disabled interface brought up
         rc_cmd(f'sudo vppctl set interface state {vif_down} up')
         out = self.op_mode(show_status)
-        self.assertIn('VPP status: mismatch', out)
+        self.assertIn('Configuration: partially applied', out)
         self.assertRegex(
             out,
             rf'interface\s+{re.escape(vif_down)}\s+VPP admin state differs '
@@ -2774,7 +2797,7 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
             r'from configuration\s+up\s+down',
         )
         rc_cmd(f'sudo ip link set {vif_up} up')
-        self.assertIn('VPP status: ok', self.op_mode(show_status))
+        self.assertIn('Configuration: applied', self.op_mode(show_status))
 
         rc_cmd('sudo vppctl lcp lcp-sync on')
 
@@ -2784,12 +2807,12 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
             ['interfaces', 'ethernet', interface, 'vif', '100', 'description', 'up']
         )
         self.cli_commit()
-        self.assertIn('VPP status: ok', self.op_mode(show_status))
+        self.assertIn('Configuration: applied', self.op_mode(show_status))
 
         # A vif on a disabled parent is expected down, not reported
         self.cli_set(loopback_path + ['disable'])
         self.cli_commit()
-        self.assertIn('VPP status: ok', self.op_mode(show_status))
+        self.assertIn('Configuration: applied', self.op_mode(show_status))
         self.cli_delete(loopback_path + ['disable'])
         self.cli_commit()
 
