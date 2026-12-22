@@ -309,6 +309,49 @@ class TestSystemLogin(VyOSUnitTestSHIM.TestCase):
 
         self.cli_delete(base_path + ['user', weak_passwd_user[0]])
 
+    def test_system_login_change_password(self):
+        # T9744: a user logged in via SSH changes their own password from
+        # their own config session. With overlayfs config sessions the commit
+        # failed with a PermissionError while removing the plaintext node.
+        username = users[0]
+        auth_path = base_path + ['user', username, 'authentication']
+        password = f'{username}-pSWd-t3st'
+
+        self.cli_set(auth_path + ['plaintext-password', password])
+        self.cli_commit()
+        old_hash = ConfigTreeQuery().value(auth_path + ['encrypted-password'])
+
+        new_password = f'{username}-n3w-pSWd-t3st'
+        script = f'/tmp/smoketest-change-password-{os.getpid()}'
+        write_file(script, '#!/bin/vbash\n'
+                   'source /opt/vyatta/etc/functions/script-template\n'
+                   'configure\n'
+                   f'set {" ".join(auth_path)} plaintext-password {new_password}\n'
+                   'commit\n'
+                   'exit\n', mode=0o644)
+        try:
+            out, err = self.ssh_send_cmd(f'/bin/vbash {script}', username, password)
+        finally:
+            os.remove(script)
+
+        self.assertNotIn('Commit failed', out + err)
+        self.assertNotIn('Traceback', out + err)
+
+        # The plaintext password must not be committed, its hash must be
+        config = ConfigTreeQuery()
+        self.assertFalse(config.exists(auth_path + ['plaintext-password']))
+        new_hash = config.value(auth_path + ['encrypted-password'])
+        self.assertNotEqual(new_hash, old_hash)
+        shadow = cmdl(['getent', 'shadow', username], sudo=True)
+        self.assertEqual(shadow.split(':')[1], new_hash)
+
+        # Only the new password lets the user log in
+        out, err = self.ssh_send_cmd(ssh_test_command, username, new_password)
+        self.assertFalse(err)
+        self.assertEqual(out, self.ssh_test_command_result)
+        with self.assertRaises(paramiko.AuthenticationException):
+            self.ssh_send_cmd(ssh_test_command, username, password)
+
     def test_system_login_otp(self):
         otp_user = 'otp-test_user'
         otp_password = 'SuperTestPassword'
