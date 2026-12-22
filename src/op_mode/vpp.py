@@ -536,54 +536,63 @@ def _problems(mismatches: list[Mismatch]) -> list[dict]:
     ]
 
 
+def _process_state() -> str:
+    """Get the state of the VPP process: restarting, running or stopped"""
+    # The failure handler stops VPP and adds its configuration back
+    if vpp_status.failure_handler_running():
+        return 'restarting'
+    if is_systemd_service_active('vpp.service'):
+        return 'running'
+    return 'stopped'
+
+
 def _get_status_raw() -> dict:
     failure = vpp_status.get_failure('vpp')
-    # The failure handler deletes 'vpp' for a moment and stops VPP: show
-    # 'restarting', not that temporary state
-    if vpp_status.failure_handler_running():
-        return {'status': 'restarting', 'reason': failure.get('reason')}
+    data = {
+        'process': _process_state(),
+        'reason': failure.get('reason'),
+        # Left out of the running configuration, so the checks below miss them
+        'failed': vpp_status.failed_at_boot(),
+    }
+    if data['reason'] and failure.get('at_boot'):
+        data['reason'] = f"failed at boot: {data['reason']}"
 
+    # The failure handler deletes 'vpp' for a moment: show 'restoring', not
+    # that temporary state
+    if data['process'] == 'restarting':
+        return {**data, 'configuration': 'restoring'}
     config = ConfigTreeQuery()
     if not config.exists(['vpp']):
-        # Not applied at boot, or the failure handler deleted 'vpp' and could
-        # not add the previous configuration back
-        if failure:
-            status = 'failed to load at boot' if failure['at_boot'] else 'failed'
-            return {'status': status, 'reason': failure['reason']}
-        return {'status': 'not configured'}
+        # Not applied at boot, or the failure handler could not add it back
+        failed = failure or data['failed']
+        return {**data, 'configuration': 'failed' if failed else 'not configured'}
+    if data['process'] == 'stopped':
+        return {**data, 'configuration': 'failed'}
 
-    if not is_systemd_service_active('vpp.service'):
-        reason = failure.get('reason')
-        if reason and failure.get('at_boot'):
-            reason = f'failed at boot: {reason}'
-        return {'status': 'not running', 'reason': reason}
     try:
         vpp = VPPControl()
     except Exception as e:  # pylint: disable=broad-exception-caught
-        return {'status': 'unknown', 'reason': f'cannot connect to the VPP API: {e}'}
-
-    mismatches = run_checks(config.config, vpp)
-    # Left out of the running configuration, so the checks above miss them
-    failed_at_boot = vpp_status.failed_at_boot()
-    if failed_at_boot:
-        return {
-            'status': 'failed to load at boot',
-            'reason': '\n'.join(failed_at_boot),
-            'problems': _problems(mismatches),
-        }
-    # Applied, but the state differs from it
-    status = 'mismatch' if mismatches else 'ok'
-    return {'status': status, 'problems': _problems(mismatches)}
+        reason = f'cannot connect to the VPP API: {e}'
+        return {**data, 'configuration': 'unknown', 'reason': reason}
+    problems = _problems(run_checks(config.config, vpp))
+    # A VPP failure while VPP runs, e.g. a dependent that failed
+    partial = problems or data['failed'] or failure
+    configuration = 'partially applied' if partial else 'applied'
+    return {**data, 'configuration': configuration, 'problems': problems}
 
 
 def _show_status_formatted(data: dict) -> str:
-    out = f"VPP status: {data['status']}"
-    reason = data.get('reason')
-    if reason and '\n' in reason:
-        # One per line, e.g. each interface that failed to load at boot
-        out += ':\n' + '\n'.join(f'  {line}' for line in reason.splitlines())
-    elif reason:
-        out += f': {reason}'
+    if data['configuration'] == 'not configured':
+        return 'VPP is not configured'
+    out = f"Process:       {data['process']}\n"
+    out += f"Configuration: {data['configuration']}"
+    if data['reason']:
+        out += f": {data['reason']}"
+    if data['failed']:
+        out += '\nFailed to load at boot:'
+        for reason in data['failed']:
+            for line in reason.splitlines():
+                out += f'\n  {line}'
     if data.get('problems'):
         table = [
             [p['kind'], p['name'], p['problem'], p['expected'], p['actual']]

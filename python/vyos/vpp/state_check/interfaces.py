@@ -149,7 +149,10 @@ def _kernel_admin_up() -> dict[str, bool]:
     return {link['ifname']: 'UP' in link['flags'] for link in links}
 
 
-def _state(up: bool) -> str:
+def _state(up: bool | None) -> str:
+    # None: the kernel does not have the interface
+    if up is None:
+        return 'missing'
     return 'up' if up else 'down'
 
 
@@ -205,7 +208,7 @@ class InterfaceChecker(Checker):
                     Mismatch(
                         'interface',
                         iface.kernel_name,
-                        'lcp pair',
+                        'present',
                         'missing',
                         LCP_PAIR_MISSING,
                     )
