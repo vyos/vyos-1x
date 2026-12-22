@@ -2101,6 +2101,7 @@ class TestFirewall(VyOSUnitTestSHIM.TestCase):
             'pppoe*',
             'pptp*',
             'l2tp*',
+            'sslvpn*',
             'sstp*',
             'vpptun*',
         ]
