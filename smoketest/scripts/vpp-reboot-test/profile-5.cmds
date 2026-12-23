@@ -1,0 +1,31 @@
+# Profile 5: VPP features
+set vpp acl ip tag-name REBOOT rule 10 action permit
+set vpp acl ip interface eth1.100 input acl-tag 10 tag-name REBOOT
+set vpp nat nat44 interface inside eth1.100
+set vpp nat nat44 interface outside eth1
+set vpp nat nat44 address-pool translation address 192.0.2.10
+set system sflow interface eth1
+set system sflow server 127.0.0.1
+set system sflow vpp
+set vpp sflow interface eth1
+set vpp ipfix collector 127.0.0.2 source-address 127.0.0.1
+set vpp ipfix interface eth1
+set service pppoe-server authentication mode noauth
+set service pppoe-server gateway-address 10.201.0.1
+set service pppoe-server client-ip-pool REBOOT range 10.201.0.0/24
+set service pppoe-server default-pool REBOOT
+set service pppoe-server interface eth1.200
+set vpp settings resource-allocation memory stats per-node-counters
+set service monitoring prometheus vpp-exporter
+set vpp acl ip interface eth0.300 output acl-tag 10 tag-name REBOOT
+set vpp acl mac tag-name REBOOT-MAC rule 10 action permit
+set vpp acl mac tag-name REBOOT-MAC rule 10 mac-address 00:00:5e:00:53:00
+set vpp acl mac tag-name REBOOT-MAC rule 10 mac-mask ff:ff:ff:ff:ff:00
+set vpp acl mac interface eth1 tag-name REBOOT-MAC
+set vpp nat nat44 static rule 100 external address 192.0.2.55
+set vpp nat nat44 static rule 100 local address 198.51.100.55
+set vpp nat cgnat interface inside eth0.300
+set vpp nat cgnat interface outside vppbond0.500
+set vpp nat cgnat rule 100 inside-prefix 10.30.0.0/24
+set vpp nat cgnat rule 100 outside-prefix 10.50.0.100/32
+set vpp settings ipsec-acceleration
