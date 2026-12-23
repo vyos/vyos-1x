@@ -207,17 +207,16 @@ def get_config(config=None):
                             {'range': new_range_dict}
                         )
 
-    if len(dhcp['high_availability']) == 1:
-        ## only default value for mode is set, need to remove ha node
+    # Ignore default XML values if high-availability is not configured
+    if not conf.exists(base + ['high-availability']):
         del dhcp['high_availability']
-    else:
-        if dict_search('high_availability.certificate', dhcp):
-            dhcp['pki'] = conf.get_config_dict(
-                ['pki'],
-                key_mangling=('-', '_'),
-                get_first_key=True,
-                no_tag_node_value_mangle=True,
-            )
+    elif dict_search('high_availability.certificate', dhcp):
+        dhcp['pki'] = conf.get_config_dict(
+            ['pki'],
+            key_mangling=('-', '_'),
+            get_first_key=True,
+            no_tag_node_value_mangle=True,
+        )
 
     if bool(list(dict_search_recursive(dhcp, 'ping_check'))):
         dhcp['any_ping_check'] = True
@@ -444,6 +443,13 @@ def verify(dhcp):
                 raise ConfigError(
                     f'DHCP high-availability requires "{tmp}" to be specified!'
                 )
+
+        ha = dhcp['high_availability']
+        if int(ha['max_response_delay']) <= int(ha['heartbeat_delay']):
+            raise ConfigError(
+                'DHCP high-availability "max-response-delay" must be greater '
+                'than "heartbeat-delay"!'
+            )
 
         if len({'certificate', 'ca_certificate'} & set(dhcp['high_availability'])) == 1:
             raise ConfigError(

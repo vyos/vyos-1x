@@ -1303,6 +1303,14 @@ class TestServiceDHCPServer(VyOSUnitTestSHIM.TestCase):
         self.cli_set(pool + ['range', '0', 'start', range_0_start])
         self.cli_set(pool + ['range', '0', 'stop', range_0_stop])
 
+        # An incomplete high-availability config must be rejected and not
+        # silently ignored - even if only a default value is set explicitly
+        self.cli_set(base_path + ['high-availability', 'mode', 'active-active'])
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+        # Remove the mode again, the test below relies on the default mode
+        self.cli_delete(base_path + ['high-availability', 'mode'])
+
         # failover
         failover_local = router
         failover_remote = inc_ip(router, 1)
@@ -1325,6 +1333,13 @@ class TestServiceDHCPServer(VyOSUnitTestSHIM.TestCase):
         self.verify_config_value(
             obj, ['Dhcp4', 'control-socket'], 'socket-name', KEA4_CTRL
         )
+
+        # Verify HA timer defaults
+        ha_path = ['Dhcp4', 'hooks-libraries', 0, 'parameters', 'high-availability']
+        self.verify_config_value(obj, ha_path, 'heartbeat-delay', 10000)
+        self.verify_config_value(obj, ha_path, 'max-response-delay', 60000)
+        self.verify_config_value(obj, ha_path, 'max-ack-delay', 5000)
+        self.verify_config_value(obj, ha_path, 'max-unacked-clients', 0)
 
         self.verify_config_object(
             obj,
@@ -1424,6 +1439,22 @@ class TestServiceDHCPServer(VyOSUnitTestSHIM.TestCase):
         self.cli_set(base_path + ['high-availability', 'status', 'secondary'])
         self.cli_set(base_path + ['high-availability', 'mode', 'active-passive'])
 
+        ha_base = base_path + ['high-availability']
+
+        # heartbeat-delay 0 would stop the HA state machine and is rejected
+        with self.assertRaises(ConfigSessionError):
+            self.cli_set(ha_base + ['heartbeat-delay', '0'])
+
+        # max-response-delay must be greater than heartbeat-delay
+        self.cli_set(ha_base + ['heartbeat-delay', '20000'])
+        self.cli_set(ha_base + ['max-response-delay', '20000'])
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+
+        self.cli_set(ha_base + ['max-response-delay', '40000'])
+        self.cli_set(ha_base + ['max-ack-delay', '7000'])
+        self.cli_set(ha_base + ['max-unacked-clients', '5'])
+
         # commit changes
         self.cli_commit()
 
@@ -1434,6 +1465,13 @@ class TestServiceDHCPServer(VyOSUnitTestSHIM.TestCase):
         self.verify_config_value(
             obj, ['Dhcp4', 'control-socket'], 'socket-name', KEA4_CTRL
         )
+
+        # Verify custom HA timers
+        ha_path = ['Dhcp4', 'hooks-libraries', 0, 'parameters', 'high-availability']
+        self.verify_config_value(obj, ha_path, 'heartbeat-delay', 20000)
+        self.verify_config_value(obj, ha_path, 'max-response-delay', 40000)
+        self.verify_config_value(obj, ha_path, 'max-ack-delay', 7000)
+        self.verify_config_value(obj, ha_path, 'max-unacked-clients', 5)
 
         self.verify_config_object(
             obj,
