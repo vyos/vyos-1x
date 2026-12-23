@@ -22,12 +22,13 @@ from enum import Enum
 from filecmp import cmp
 from os import fsync
 from os import replace
+from os import rmdir
 from os import sync
 from pathlib import Path
 from shutil import copyfile
 from struct import error as StructError
 from struct import unpack_from
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 
 from psutil import disk_partitions
 
@@ -202,9 +203,16 @@ def esp_mounted(partition: str):
                 cmdl(['mount', '-o', 'remount,ro', mounted.mountpoint])
         return
 
-    with TemporaryDirectory(prefix='vyos-esp-') as mountpoint:
+    # Not TemporaryDirectory: its cleanup would delete the ESP content when
+    # the unmount fails. rmdir() only removes the directory once it is empty.
+    mountpoint = mkdtemp(prefix='vyos-esp-')
+    try:
         cmdl(['mount', partition, mountpoint])
-        try:
-            yield mountpoint
-        finally:
-            cmdl(['umount', mountpoint])
+    except OSError:
+        rmdir(mountpoint)
+        raise
+    try:
+        yield mountpoint
+    finally:
+        cmdl(['umount', mountpoint])
+        rmdir(mountpoint)

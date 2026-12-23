@@ -18,6 +18,7 @@ import struct
 import unittest
 
 from pathlib import Path
+from shutil import rmtree
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -192,6 +193,53 @@ class TestUpdateEsp(unittest.TestCase):
         self.assertEqual((self.esp / self.loader / 'shimx64.efi').read_bytes(), installed_shim)
         self.assertEqual((self.esp / 'EFI/BOOT/grubx64.efi').read_bytes(), installed_grub)
 
+
+
+class TestEspMounted(unittest.TestCase):
+    """Fallback path: the ESP is not mounted yet"""
+
+    def setUp(self):
+        patcher = patch.object(efi, 'disk_partitions', return_value=[])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def fake_cmdl(fail: str = ''):
+        def cmdl(command):
+            if command[0] == fail:
+                raise OSError(1, f'{fail} failed')
+            return ''
+        return cmdl
+
+    def test_unmounted_and_removed(self):
+        with patch.object(efi, 'cmdl', side_effect=self.fake_cmdl()) as cmdl:
+            with efi.esp_mounted('/dev/sda2') as mountpoint:
+                self.assertTrue(Path(mountpoint).is_dir())
+        cmdl.assert_any_call(['umount', mountpoint])
+        self.assertFalse(Path(mountpoint).exists())
+
+    def test_umount_failure_keeps_esp_content(self):
+        with patch.object(efi, 'cmdl', side_effect=self.fake_cmdl('umount')):
+            with self.assertRaises(OSError):
+                with efi.esp_mounted('/dev/sda2') as mountpoint:
+                    shim = Path(mountpoint, 'EFI/VyOS/shimx64.efi')
+                    shim.parent.mkdir(parents=True)
+                    shim.write_bytes(b'shim')
+        # still "mounted": nothing below the mountpoint may be deleted
+        self.addCleanup(rmtree, mountpoint)
+        self.assertEqual(shim.read_bytes(), b'shim')
+
+    def test_mount_failure_removes_directory(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        mountpoint = Path(tmp.name, 'esp')
+        mountpoint.mkdir()
+        with patch.object(efi, 'mkdtemp', return_value=str(mountpoint)), \
+                patch.object(efi, 'cmdl', side_effect=self.fake_cmdl('mount')):
+            with self.assertRaises(OSError):
+                with efi.esp_mounted('/dev/sda2'):
+                    self.fail('must not be entered')
+        self.assertFalse(mountpoint.exists())
 
 if __name__ == '__main__':
     unittest.main()
