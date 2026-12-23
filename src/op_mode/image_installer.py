@@ -97,6 +97,7 @@ MSG_ERR_UNSUPPORTED_SIGNATURE_TYPE: str = 'Unsupported signature type, signature
 MSG_ERR_MISSING_KERNEL: str = 'The new image does not contain a Linux Kernel.'
 MSG_ERR_SECURE_BOOT_SIGNATURE: str = 'Secure Boot is enabled, but the Linux Kernel of the new image is not signed by an enrolled key. The new image would not boot.'
 MSG_ERR_SIGNED_BOOTLOADER_MISSING: str = 'Signed EFI boot loader binaries are missing: {0}. The installed system would not boot with UEFI Secure Boot.'
+MSG_WARN_NO_ESP: str = 'No EFI System Partition found. This system was installed in BIOS mode without one and cannot boot with UEFI or Secure Boot. Re-install it to get one.'
 MSG_INFO_INSTALL_WELCOME: str = 'Welcome to VyOS installation!\nThis command will install VyOS to your permanent storage.'
 MSG_INFO_INSTALL_EXIT: str = 'Exiting from VyOS installation'
 MSG_INFO_INSTALL_SUCCESS: str = 'The image installed successfully; please reboot now.'
@@ -1211,17 +1212,42 @@ def migrate_bash_history(target_dir: str):
         _mkdir_and_copy_file(history_file, target_history)
 
 
-def update_efi_bootloader(squashfs: str) -> None:
-    """Refresh shim/GRUB on all ESPs from the image being added
+def _update_esp(esp: str, chroot: str) -> efi.EspResult:
+    """Run grub-install of the image in chroot against an outdated ESP"""
+    from vyos.utils.boot import is_uefi_system
+
+    with efi.esp_mounted(esp) as esp_dir:
+        result = efi.check_esp(esp_dir, chroot)
+        if result != efi.EspResult.OUTDATED:
+            return result
+
+        efi_dir = f'{chroot}/boot/efi'
+        cmdl(['mount', '--bind', esp_dir, efi_dir])
+        try:
+            grub.install(disk.partition_parent(esp), '/boot/', '/boot/efi',
+                         chroot=chroot, nvram=is_uefi_system())
+        finally:
+            cmdl(['umount', efi_dir])
+    return efi.EspResult.UPDATED
+
+
+def update_efi_bootloader(squashfs: str, root_dir: str) -> None:
+    """Install the boot loader of the image being added on all ESPs
 
     The ESP is shared by all images. Without this, shim and GRUB stay at
-    whatever "install image" wrote, missing fixes and SBAT updates.
+    whatever "install image" wrote, missing fixes and SBAT updates. The new
+    image's grub-install writes the same layout as "install image" does.
     """
     if not efi.is_supported_arch():
         Warning(efi.MSG_WARN_ARCH_UNSUPPORTED.format(platform.machine()))
         return
 
     print('Updating EFI boot loader')
+    esps = disk.find_esp()
+    if not esps:
+        Warning(MSG_WARN_NO_ESP)
+        return
+
     Path(DIR_ROOTFS_SRC).mkdir(mode=0o755, parents=True, exist_ok=True)
     if not disk.partition_mount(squashfs, DIR_ROOTFS_SRC, 'squashfs'):
         Warning(f'Could not mount {squashfs}. EFI boot loader was not updated.')
@@ -1233,23 +1259,19 @@ def update_efi_bootloader(squashfs: str) -> None:
                     'EFI boot loader was not updated.')
             return
 
-        esps = disk.find_esp()
-        if not esps:
-            print('No EFI system partition found, skipping')
-            return
-
-        for esp in esps:
-            try:
-                with efi.esp_mounted(esp) as esp_dir:
-                    result = efi.update_esp(esp_dir, DIR_ROOTFS_SRC)
-            except Exception as e:
-                Warning(f'EFI boot loader update on {esp} failed: {e}\n'
-                        'Shim and GRUB on it may be outdated or inconsistent. '
-                        'Check before rebooting.')
-                continue
-            print(f'{esp}: {result.value}')
-            if result == efi.EspResult.NO_LOADER:
-                Warning(f'{esp} holds no VyOS boot loader, it was not updated.')
+        Path(f'{root_dir}/boot/efi').mkdir(exist_ok=True)
+        with efi.image_chroot(DIR_ROOTFS_SRC, f'{root_dir}/boot') as chroot:
+            for esp in esps:
+                try:
+                    result = _update_esp(esp, chroot)
+                except Exception as e:
+                    Warning(f'EFI boot loader update on {esp} failed: {e}\n'
+                            'Shim and GRUB on it may be outdated or '
+                            'inconsistent. Check before rebooting.')
+                    continue
+                print(f'{esp}: {result.value}')
+                if result == efi.EspResult.NO_LOADER:
+                    Warning(f'{esp} holds no VyOS boot loader, it was not updated.')
     except Exception as e:
         Warning(f'EFI boot loader update failed: {e}\n'
                 'Shim and GRUB on the EFI system partition may be outdated '
@@ -1417,7 +1439,8 @@ def add_image(image_path: str, vrf: str = None, username: str = '',
         copy(f'{DIR_ISO_MOUNT}/live/filesystem.squashfs',
              f'{root_dir}/boot/{image_name}/{image_name}.squashfs')
 
-        update_efi_bootloader(f'{root_dir}/boot/{image_name}/{image_name}.squashfs')
+        update_efi_bootloader(f'{root_dir}/boot/{image_name}/{image_name}.squashfs',
+                              root_dir)
 
         # unmount an ISO and cleanup
         cleanup([str(iso_path)])

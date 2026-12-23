@@ -94,106 +94,87 @@ class TestSbat(unittest.TestCase):
         self.assertTrue(efi.sbat_is_downgrade(vyos, debian))
         self.assertFalse(efi.sbat_is_downgrade(vyos, vyos))
 
+    def test_no_common_component(self):
+        grub = {'grub': (4, '2.06'), 'grub.debian': (4, '2.06-13')}
+        shim = {'shim': (4, '1'), 'shim.vyos': (1, '1.0')}
+        self.assertFalse(efi.sbat_is_downgrade(grub, shim))
+
     def test_downgrade_without_sbat(self):
         new = {'shim': (4, '1'), 'shim.vyos': (1, '16.0')}
         self.assertFalse(efi.sbat_is_downgrade(None, new))
         self.assertTrue(efi.sbat_is_downgrade(new, None))
 
 
-class TestUpdateEsp(unittest.TestCase):
+class TestCheckEsp(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.rootfs = f'{tmp.name}/rootfs'
         self.esp = Path(tmp.name, 'esp')
         self.loader = f'EFI/{efi.BOOTLOADER_ID}'
-
-    def image(self, shim: bytes, grub: bytes, helpers: bool = True) -> None:
-        files = {efi.SIGNED_SHIM: shim, efi.SIGNED_GRUB: grub}
-        if helpers:
-            files |= {efi.SIGNED_MM: make_pe(shim_sbat(4, 'debian', '15.8'), b'mm'),
-                      efi.SIGNED_FB: make_pe(shim_sbat(4, 'debian', '15.8'), b'fb'),
-                      efi.SHIM_CSV: b'csv'}
-        for path, data in files.items():
+        self.shim = make_pe(shim_sbat(4, 'vyos', '16.0'), b'shim')
+        self.grub = make_pe(grub_sbat(5, '2.06-13+deb12u2'), b'grub')
+        for path, data in {efi.SIGNED_SHIM: self.shim, efi.SIGNED_GRUB: self.grub}.items():
             Path(f'{self.rootfs}{path}').parent.mkdir(parents=True, exist_ok=True)
             Path(f'{self.rootfs}{path}').write_bytes(data)
 
-    def esp_install(self, shim: bytes, grub: bytes) -> None:
-        for name, data in {f'{self.loader}/shimx64.efi': shim,
-                           f'{self.loader}/grubx64.efi': grub,
-                           'EFI/BOOT/BOOTX64.EFI': shim,
-                           'EFI/BOOT/grubx64.efi': grub,
-                           'EFI/BOOT/fbx64.efi': b'old fb'}.items():
+    def esp_write(self, files: dict[str, bytes]) -> None:
+        for name, data in files.items():
             (self.esp / name).parent.mkdir(parents=True, exist_ok=True)
             (self.esp / name).write_bytes(data)
 
+    def secure_boot_layout(self, shim: bytes, grub: bytes) -> None:
+        """What grub-install --uefi-secure-boot --force-extra-removable writes"""
+        self.esp_write({f'{self.loader}/shimx64.efi': shim,
+                        f'{self.loader}/grubx64.efi': grub,
+                        efi.ESP_GRUB_CFG: b'configfile $prefix/grub.cfg',
+                        'EFI/BOOT/BOOTX64.EFI': shim,
+                        'EFI/BOOT/grubx64.efi': grub})
+
+    def check(self) -> efi.EspResult:
+        return efi.check_esp(str(self.esp), self.rootfs)
+
     def test_no_loader(self):
         self.esp.mkdir()
-        self.image(make_pe(shim_sbat(4, 'vyos', '16.0')), make_pe(grub_sbat(5, '2.06-13')))
-        self.assertEqual(efi.update_esp(str(self.esp), self.rootfs), efi.EspResult.NO_LOADER)
+        self.assertEqual(self.check(), efi.EspResult.NO_LOADER)
 
     def test_fallback_only_is_not_vyos(self):
-        foreign = b'foreign boot loader'
-        (self.esp / 'EFI/BOOT').mkdir(parents=True)
-        (self.esp / 'EFI/BOOT/BOOTX64.EFI').write_bytes(foreign)
-        self.image(make_pe(shim_sbat(4, 'vyos', '16.0')), make_pe(grub_sbat(5, '2.06-13')))
+        self.esp_write({'EFI/BOOT/BOOTX64.EFI': b'foreign boot loader'})
+        self.assertEqual(self.check(), efi.EspResult.NO_LOADER)
 
-        self.assertEqual(efi.update_esp(str(self.esp), self.rootfs), efi.EspResult.NO_LOADER)
-        self.assertEqual((self.esp / 'EFI/BOOT/BOOTX64.EFI').read_bytes(), foreign)
+    def test_current(self):
+        self.secure_boot_layout(self.shim, self.grub)
+        self.assertEqual(self.check(), efi.EspResult.CURRENT)
 
-    def test_upgrade(self):
-        old_shim = make_pe(shim_sbat(4, 'debian', '15.8'))
-        new_shim = make_pe(shim_sbat(4, 'vyos', '16.0'))
-        new_grub = make_pe(grub_sbat(5, '2.06-13+deb12u2'))
-        self.esp_install(old_shim, make_pe(grub_sbat(4, '2.06-13+deb12u1')))
-        self.image(new_shim, new_grub)
+    def test_legacy_layout_is_outdated(self):
+        # unsigned GRUB core image with built-in prefix, no shim, no grub.cfg
+        core = make_pe(None, b'grub core image')
+        self.esp_write({f'{self.loader}/grubx64.efi': core,
+                        'EFI/BOOT/BOOTX64.EFI': core})
+        self.assertEqual(self.check(), efi.EspResult.OUTDATED)
 
-        self.assertEqual(efi.update_esp(str(self.esp), self.rootfs), efi.EspResult.UPDATED)
-        self.assertEqual((self.esp / self.loader / 'shimx64.efi').read_bytes(), new_shim)
-        self.assertEqual((self.esp / 'EFI/BOOT/BOOTX64.EFI').read_bytes(), new_shim)
-        self.assertEqual((self.esp / self.loader / 'grubx64.efi').read_bytes(), new_grub)
-        self.assertEqual((self.esp / 'EFI/BOOT/grubx64.efi').read_bytes(), new_grub)
-        # optional files: refreshed when present, never added
-        self.assertNotEqual((self.esp / 'EFI/BOOT/fbx64.efi').read_bytes(), b'old fb')
-        self.assertFalse((self.esp / 'EFI/BOOT/mmx64.efi').exists())
-        self.assertFalse(list(self.esp.rglob('*.new')))
+    def test_missing_grub_cfg_is_outdated(self):
+        self.secure_boot_layout(self.shim, self.grub)
+        (self.esp / efi.ESP_GRUB_CFG).unlink()
+        self.assertEqual(self.check(), efi.EspResult.OUTDATED)
 
-        self.assertEqual(efi.update_esp(str(self.esp), self.rootfs), efi.EspResult.CURRENT)
+    def test_older_loader_is_outdated(self):
+        self.secure_boot_layout(make_pe(shim_sbat(4, 'debian', '15.8')),
+                                make_pe(grub_sbat(4, '2.06-13+deb12u1')))
+        self.assertEqual(self.check(), efi.EspResult.OUTDATED)
 
-    def test_shim_written_last(self):
-        self.esp_install(make_pe(shim_sbat(4, 'debian', '15.8')),
-                         make_pe(grub_sbat(4, '2.06-13+deb12u1')))
-        self.image(make_pe(shim_sbat(4, 'vyos', '16.0')), make_pe(grub_sbat(5, '2.06-13+deb12u2')))
+    def test_newer_loader_is_kept(self):
+        # newer GRUB installed: the set must stay, even with an older shim
+        self.secure_boot_layout(make_pe(shim_sbat(4, 'debian', '15.8')),
+                                make_pe(grub_sbat(6, '2.12-1')))
+        self.assertEqual(self.check(), efi.EspResult.NEWER_INSTALLED)
 
-        written = []
-        with patch.object(efi, '_install_file', side_effect=lambda src, dst: written.append(dst.name)):
-            efi.update_esp(str(self.esp), self.rootfs)
-        self.assertEqual(written[-2:], ['shimx64.efi', 'BOOTX64.EFI'])
-
-    def test_missing_shim_is_installed(self):
-        grub = make_pe(grub_sbat(5, '2.06-13+deb12u2'))
-        (self.esp / self.loader).mkdir(parents=True)
-        (self.esp / self.loader / 'grubx64.efi').write_bytes(grub)
-        shim = make_pe(shim_sbat(4, 'vyos', '16.0'))
-        self.image(shim, grub, helpers=False)
-
-        self.assertEqual(efi.update_esp(str(self.esp), self.rootfs), efi.EspResult.UPDATED)
-        self.assertEqual((self.esp / self.loader / 'shimx64.efi').read_bytes(), shim)
-        self.assertFalse((self.esp / 'EFI/BOOT').exists())
-
-    def test_downgrade_refused(self):
-        installed_shim = make_pe(shim_sbat(4, 'vyos', '16.0'))
-        installed_grub = make_pe(grub_sbat(5, '2.06-13+deb12u2'))
-        self.esp_install(installed_shim, installed_grub)
-        # newer shim, but older GRUB: the set must stay untouched
-        self.image(make_pe(shim_sbat(4, 'vyos', '16.1')), make_pe(grub_sbat(4, '2.06-13+deb12u1')))
-
-        self.assertEqual(efi.update_esp(str(self.esp), self.rootfs),
-                         efi.EspResult.NEWER_INSTALLED)
-        self.assertEqual((self.esp / self.loader / 'shimx64.efi').read_bytes(), installed_shim)
-        self.assertEqual((self.esp / 'EFI/BOOT/grubx64.efi').read_bytes(), installed_grub)
-
-
+    def test_different_products_are_not_compared(self):
+        # GRUB where shim goes (BOOTX64.EFI of a legacy install): its version
+        # must not be compared with the one of shim
+        self.esp_write({f'{self.loader}/grubx64.efi': make_pe(None),
+                        'EFI/BOOT/BOOTX64.EFI': make_pe(grub_sbat(4, '99'))})
+        self.assertEqual(self.check(), efi.EspResult.OUTDATED)
 
 class TestEspMounted(unittest.TestCase):
     """Fallback path: the ESP is not mounted yet"""
