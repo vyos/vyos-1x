@@ -1239,8 +1239,14 @@ def update_efi_bootloader(squashfs: str) -> None:
             return
 
         for esp in esps:
-            with efi.esp_mounted(esp) as esp_dir:
-                result = efi.update_esp(esp_dir, DIR_ROOTFS_SRC)
+            try:
+                with efi.esp_mounted(esp) as esp_dir:
+                    result = efi.update_esp(esp_dir, DIR_ROOTFS_SRC)
+            except Exception as e:
+                Warning(f'EFI boot loader update on {esp} failed: {e}\n'
+                        'Shim and GRUB on it may be outdated or inconsistent. '
+                        'Check before rebooting.')
+                continue
             print(f'{esp}: {result.value}')
             if result == efi.EspResult.NO_LOADER:
                 Warning(f'{esp} holds no VyOS boot loader, it was not updated.')
