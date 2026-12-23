@@ -14,6 +14,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+import os
 import unittest
 
 from filecmp import cmp
@@ -22,6 +23,7 @@ from vyos.system import disk
 from vyos.system import efi
 from vyos.system.image import is_live_boot
 from vyos.utils.boot import is_uefi_system
+from vyos.utils.process import cmdl
 
 
 class TestEfiBootloader(unittest.TestCase):
@@ -45,11 +47,20 @@ class TestEfiBootloader(unittest.TestCase):
         # The harness installs the image under test, so the ESP must carry
         # exactly the shim and GRUB shipped with it.
         for esp, mountpoint in self.esp_mounts:
-            for dst, src, always in efi.ESP_FILES:
-                if not always:
-                    continue
+            for dst, src in efi.ESP_FILES:
                 with self.subTest(esp=esp, file=dst):
                     self.assertTrue(cmp(src, f'{mountpoint}/{dst}', shallow=False))
+            # without it the signed GRUB stops at its prompt
+            with self.subTest(esp=esp, file=efi.ESP_GRUB_CFG):
+                self.assertTrue(os.path.isfile(f'{mountpoint}/{efi.ESP_GRUB_CFG}'))
+
+    def test_boot_entry_starts_shim(self):
+        # firmware refuses the Debian signed GRUB with Secure Boot enabled
+        entries = [line for line in cmdl(['efibootmgr', '--verbose'], sudo=True).splitlines()
+                   if f' {efi.BOOTLOADER_ID}\t' in line or f' {efi.BOOTLOADER_ID} ' in line]
+        self.assertTrue(entries, 'no VyOS boot entry')
+        for entry in entries:
+            self.assertIn('shimx64.efi', entry.lower())
 
 
 if __name__ == '__main__':
