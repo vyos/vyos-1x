@@ -19,6 +19,7 @@ from vyos import ConfigError
 from vyos.base import Warning
 from vyos.config import Config
 from vyos.configdict import get_interface_dict
+from vyos.configdep import called_as_dependent
 from vyos.configdep import set_dependents, call_dependents
 from vyos.configverify import verify_mtu_ipv6
 from vyos.ifconfig import Interface
@@ -35,22 +36,13 @@ from vyos.vpp.config_verify import verify_vpp_tunnel_source_address
 from vyos.vpp.config_verify import verify_vpp_remove_interface
 from vyos.vpp.utils import cli_ethernet_with_vifs_ifaces
 from vyos.vpp import status as vpp_status
+from vyos.vpp.interface_rollback import rollback
+from vyos.vpp.interface_rollback import running_config
 from vyos.vpp.state_check.interfaces import check_interfaces
 
 
-def get_config(config=None) -> dict:
-    """Get VXLAN interface configuration
-
-    Args:
-        config (vyos.config.Config, optional): The VyOS configuration dictionary
-    Returns:
-        dict: VXLAN interface configuration
-    """
-    if config:
-        conf = config
-    else:
-        conf = Config()
-
+def _interface_config(conf) -> dict:
+    """Get the VXLAN interface dict from the session version of conf"""
     base = ['interfaces', 'vpp', 'vxlan']
 
     ifname, config = get_interface_dict(conf, base)
@@ -65,16 +57,8 @@ def get_config(config=None) -> dict:
     # list of all Ethernet interfaces with vifs
     config['vpp_ether_vif_ifaces'] = cli_ethernet_with_vifs_ifaces(conf)
 
-    # Dependency
     config['xconn_members'] = deps_xconnect_dict(conf)
-    if ifname in config['xconn_members']:
-        for xconn_iface in config['xconn_members'][ifname]:
-            set_dependents('vpp_interfaces_xconnect', conf, xconn_iface)
-
     config['bridge_members'] = deps_bridge_dict(conf)
-    if ifname in config['bridge_members']:
-        for bridge_iface in config['bridge_members'][ifname]:
-            set_dependents('vpp_interfaces_bridge', conf, bridge_iface)
 
     # Get 'vpp settings' config with default values
     config['vpp_settings'] = conf.get_config_dict(
@@ -93,6 +77,38 @@ def get_config(config=None) -> dict:
         no_tag_node_value_mangle=True,
     )
 
+    return config
+
+
+def get_config(config=None) -> dict:
+    """Get VXLAN interface configuration
+
+    Args:
+        config (vyos.config.Config, optional): The VyOS configuration dictionary
+    Returns:
+        dict: VXLAN interface configuration
+    """
+    conf = config if config else Config()
+
+    config = _interface_config(conf)
+    if 'remove_vpp' in config:
+        return config
+
+    # The version before this commit, to go back to if the change fails
+    if 'new_interface' not in config and 'deleted' not in config:
+        config['previous'] = _interface_config(running_config(conf))
+
+    # Dependency
+    ifname = config['ifname']
+
+    if ifname in config['xconn_members']:
+        for xconn_iface in config['xconn_members'][ifname]:
+            set_dependents('vpp_interfaces_xconnect', conf, xconn_iface)
+
+    if ifname in config['bridge_members']:
+        for bridge_iface in config['bridge_members'][ifname]:
+            set_dependents('vpp_interfaces_bridge', conf, bridge_iface)
+
     # NAT dependency
     if conf.exists(['vpp', 'nat', 'nat44']):
         set_dependents('vpp_nat_nat44', conf)
@@ -103,6 +119,8 @@ def get_config(config=None) -> dict:
     if conf.exists(['vpp', 'acl']):
         set_dependents('vpp_acl', conf)
 
+    # A copy for the rollback: call_dependents() empties the list
+    config['dependents'] = list(conf.dependency_list)
     return config
 
 
@@ -170,32 +188,33 @@ def apply(config):
         return None
 
     ifname = config.get('ifname')
-    # Delete interface
     vxlan = VPPVXLANInterface(ifname, config)
-    vxlan.remove()
 
     if 'deleted' in config:
+        vxlan.remove()
         vpp_status.clear_failure(ifname)
         return None
 
     try:
+        vxlan.remove()
         vxlan.update(config)
         # The interface must be in VPP with the configured
         # admin state; a difference fails the commit
         check_interfaces(vxlan.vpp, config)
+        call_dependents()
     except Exception as e:
         vpp_status.record_boot_failure(ifname, e)
-        # Remove only a new interface. An existing one stays in the running
-        # configuration, though remove() above may have taken it out of VPP
+        # vpp.py restores the whole previous VPP configuration itself
+        if called_as_dependent():
+            raise
+        # A new interface has no previous version: only remove it
         if 'new_interface' in config:
             vxlan.remove_after_failure()
-        else:
-            # Its dependents, e.g. bridge membership, may have gone with it
-            call_dependents()
-        raise
+            raise
+        # Restore the previous version, then fail the commit
+        result = rollback(VPPVXLANInterface, config)
+        raise ConfigError(f'{vpp_status.unwrap_error(e)}. {result}') from e
     vpp_status.clear_failure(ifname)
-
-    call_dependents()
 
     return None
 

@@ -17,6 +17,7 @@
 
 from systemd import journal
 
+from vyos import ConfigError
 from vyos.vpp import VPPControl
 
 
@@ -31,6 +32,11 @@ class VPPInterface:
     def remove(self, *args) -> None:
         """Remove the interface from VPP"""
         raise NotImplementedError
+
+    def check_removed(self) -> None:
+        """Raise if the interface is still in VPP: a refused delete is not reported"""
+        if self.vpp.get_sw_if_index(self.vpp_ifname) is not None:
+            raise ConfigError(f'{self.ifname}: VPP did not delete the interface')
 
     def remove_after_failure(self, *args) -> None:
         """Remove what a failed apply left in VPP

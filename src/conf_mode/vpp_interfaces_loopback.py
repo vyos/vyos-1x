@@ -20,6 +20,7 @@ from vyos.config import Config
 from vyos.configdict import get_interface_dict
 from vyos.configverify import verify_mtu_parent
 from vyos.configverify import verify_vlan_config
+from vyos.configdep import called_as_dependent
 from vyos.configdep import set_dependents, call_dependents
 from vyos.utils.process import is_systemd_service_active
 
@@ -28,25 +29,16 @@ from vyos.vpp.config_deps import deps_bridge_dict
 from vyos.vpp.config_verify import verify_vpp_remove_bridge_interface
 from vyos.vpp.config_verify import verify_vpp_remove_interface
 from vyos.vpp import status as vpp_status
+from vyos.vpp.interface_rollback import rollback
+from vyos.vpp.interface_rollback import running_config
 from vyos.vpp.state_check.interfaces import check_interfaces
 
 # MTU VPP creates a loopback with when none is configured
 VPP_LOOPBACK_DEFAULT_MTU = 9000
 
 
-def get_config(config=None) -> dict:
-    """Get Loopback interface configuration
-
-    Args:
-        config (vyos.config.Config, optional): The VyOS configuration dictionary
-    Returns:
-        dict: Loopback interface configuration
-    """
-    if config:
-        conf = config
-    else:
-        conf = Config()
-
+def _interface_config(conf) -> dict:
+    """Get the Loopback interface dict from the session version of conf"""
     base = ['interfaces', 'vpp', 'loopback']
 
     ifname, config = get_interface_dict(conf, base)
@@ -81,8 +73,33 @@ def get_config(config=None) -> dict:
         no_tag_node_value_mangle=True,
     )
 
-    # Bridge dependency - reattach as BVI after this loopback is recreated
     config['bridge_members'] = deps_bridge_dict(conf)
+
+    return config
+
+
+def get_config(config=None) -> dict:
+    """Get Loopback interface configuration
+
+    Args:
+        config (vyos.config.Config, optional): The VyOS configuration dictionary
+    Returns:
+        dict: Loopback interface configuration
+    """
+    conf = config if config else Config()
+
+    config = _interface_config(conf)
+    if 'remove_vpp' in config:
+        return config
+
+    # The version before this commit, to go back to if the change fails
+    if 'new_interface' not in config and 'deleted' not in config:
+        config['previous'] = _interface_config(running_config(conf))
+
+    # Dependency
+    ifname = config['ifname']
+
+    # Bridge: reattach as BVI after this loopback is recreated
     if ifname in config['bridge_members']:
         for bridge_iface in config['bridge_members'][ifname]:
             set_dependents('vpp_interfaces_bridge', conf, bridge_iface)
@@ -97,6 +114,8 @@ def get_config(config=None) -> dict:
     if conf.exists(['vpp', 'acl']):
         set_dependents('vpp_acl', conf)
 
+    # A copy for the rollback: call_dependents() empties the list
+    config['dependents'] = list(conf.dependency_list)
     return config
 
 
@@ -143,30 +162,32 @@ def apply(config):
 
     ifname = config.get('ifname')
     loopback = VPPLoopbackInterface(ifname, config)
-    loopback.remove()
 
     if 'deleted' in config:
+        loopback.remove()
         vpp_status.clear_failure(ifname)
         return
 
     try:
+        loopback.remove()
         loopback.update(config)
         # The interface and its VLANs must be in VPP with the configured
         # admin state; a difference fails the commit
         check_interfaces(loopback.vpp, config)
+        call_dependents()
     except Exception as e:
         vpp_status.record_boot_failure(ifname, e)
-        # Remove only a new interface. An existing one stays in the running
-        # configuration, though remove() above may have taken it out of VPP
+        # vpp.py restores the whole previous VPP configuration itself
+        if called_as_dependent():
+            raise
+        # A new interface has no previous version: only remove it
         if 'new_interface' in config:
             loopback.remove_after_failure()
-        else:
-            # Its dependents, e.g. bridge membership, may have gone with it
-            call_dependents()
-        raise
+            raise
+        # Restore the previous version, then fail the commit
+        result = rollback(VPPLoopbackInterface, config)
+        raise ConfigError(f'{vpp_status.unwrap_error(e)}. {result}') from e
     vpp_status.clear_failure(ifname)
-
-    call_dependents()
 
     return None
 

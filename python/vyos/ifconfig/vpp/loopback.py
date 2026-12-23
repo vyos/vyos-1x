@@ -101,6 +101,7 @@ class VPPLoopbackInterface(Interface, VPPInterface):
 
             # Delete loopback interface
             self.delete()
+            self.check_removed()
 
     def update(self, config):
         # Add loopback interface
