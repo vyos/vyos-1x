@@ -1,0 +1,11 @@
+# Profile 1: bare minimum - two NICs with VLANs, one of them disabled, and a
+# loopback
+set vpp settings interface eth1
+set vpp settings interface eth0
+set interfaces ethernet eth1 address 192.0.2.1/24
+set interfaces ethernet eth1 vif 100 address 198.51.100.1/24
+set interfaces ethernet eth1 vif 200 address 203.0.113.1/24
+set interfaces ethernet eth0 vif 300 address 10.30.0.1/24
+set interfaces ethernet eth0 vif 400 address 10.40.0.1/24
+set interfaces ethernet eth0 vif 400 disable
+set interfaces vpp loopback vpplo1 address 10.255.0.1/32
