@@ -158,9 +158,11 @@ def get_config(config=None) -> dict:
         for xconn_iface in config['xconn_members'][ifname]:
             set_dependents('vpp_interfaces_xconnect', conf, xconn_iface)
 
-    if ifname in config['bridge_members']:
-        for bridge_iface in config['bridge_members'][ifname]:
-            set_dependents('vpp_interfaces_bridge', conf, bridge_iface)
+    # A bridge can also have a VLAN of the bond as a member
+    for member, bridges in config['bridge_members'].items():
+        if member == ifname or member.startswith(f'{ifname}.'):
+            for bridge_iface in bridges:
+                set_dependents('vpp_interfaces_bridge', conf, bridge_iface)
 
     # PPPoE dependency
     if any(i == ifname or i.startswith(f'{ifname}.') for i in config['pppoe_ifaces']):
@@ -179,6 +181,10 @@ def get_config(config=None) -> dict:
     # IPFIX dependency
     if conf.exists(['vpp', 'ipfix']):
         set_dependents('vpp_ipfix', conf)
+
+    # Static ARP dependency
+    if 'static_arp' in config:
+        set_dependents('static_arp', conf)
 
     # A copy for the rollback: call_dependents() empties the list
     config['dependents'] = list(conf.dependency_list)

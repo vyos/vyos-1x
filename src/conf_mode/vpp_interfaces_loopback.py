@@ -99,10 +99,11 @@ def get_config(config=None) -> dict:
     # Dependency
     ifname = config['ifname']
 
-    # Bridge: reattach as BVI after this loopback is recreated
-    if ifname in config['bridge_members']:
-        for bridge_iface in config['bridge_members'][ifname]:
-            set_dependents('vpp_interfaces_bridge', conf, bridge_iface)
+    # Bridge: reattach this loopback (BVI) or its VLANs after it is recreated
+    for member, bridges in config['bridge_members'].items():
+        if member == ifname or member.startswith(f'{ifname}.'):
+            for bridge_iface in bridges:
+                set_dependents('vpp_interfaces_bridge', conf, bridge_iface)
 
     # NAT dependency
     if conf.exists(['vpp', 'nat', 'nat44']):
@@ -113,6 +114,10 @@ def get_config(config=None) -> dict:
     # ACL dependency
     if conf.exists(['vpp', 'acl']):
         set_dependents('vpp_acl', conf)
+
+    # Static ARP dependency
+    if 'static_arp' in config:
+        set_dependents('static_arp', conf)
 
     # A copy for the rollback: call_dependents() empties the list
     config['dependents'] = list(conf.dependency_list)

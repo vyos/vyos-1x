@@ -124,6 +124,10 @@ def get_config(config=None) -> dict:
     if conf.exists(['vpp', 'acl']):
         set_dependents('vpp_acl', conf)
 
+    # Static ARP dependency
+    if 'static_arp' in config:
+        set_dependents('static_arp', conf)
+
     # A copy for the rollback: call_dependents() empties the list
     config['dependents'] = list(conf.dependency_list)
     return config
@@ -161,6 +165,14 @@ def verify(config):
         raise ConfigError('Remote address must not be the same as source address')
 
     verify_mtu_ipv6(config)
+
+    # The bridge accepts only "teb" members
+    ifname = config['ifname']
+    if ifname in config['bridge_members'] and config['tunnel_type'] != 'teb':
+        raise ConfigError(
+            f'GRE interface "{ifname}" in bridge must have tunnel-type "teb". '
+            f'Current tunnel-type is "{config["tunnel_type"]}".'
+        )
 
     # Disable checks as point-to-multipoint mode does not work without 'teib' feature that is not implemented yet
     # # check multipoint mode

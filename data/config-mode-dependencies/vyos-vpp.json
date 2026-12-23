@@ -17,6 +17,7 @@
         "vpp_per_node_counters": ["service_monitoring_prometheus"]
     },
     "vpp_interfaces_bonding": {
+        "static_arp": ["protocols_static_arp"],
         "vpp_interfaces_xconnect": ["vpp_interfaces_xconnect"],
         "vpp_interfaces_bridge": ["vpp_interfaces_bridge"],
         "vpp_acl": ["vpp_acl"],
@@ -26,6 +27,7 @@
         "pppoe_server": ["service_pppoe-server"]
     },
     "vpp_interfaces_gre": {
+        "static_arp": ["protocols_static_arp"],
         "vpp_interfaces_xconnect": ["vpp_interfaces_xconnect"],
         "vpp_interfaces_bridge": ["vpp_interfaces_bridge"],
         "vpp_acl": ["vpp_acl"],
@@ -39,12 +41,14 @@
         "vpp_nat_cgnat": ["vpp_nat_cgnat"]
     },
     "vpp_interfaces_loopback": {
+        "static_arp": ["protocols_static_arp"],
         "vpp_interfaces_bridge": ["vpp_interfaces_bridge"],
         "vpp_acl": ["vpp_acl"],
         "vpp_nat_nat44": ["vpp_nat_nat44"],
         "vpp_nat_cgnat": ["vpp_nat_cgnat"]
     },
     "vpp_interfaces_vxlan": {
+        "static_arp": ["protocols_static_arp"],
         "vpp_interfaces_bridge": ["vpp_interfaces_bridge"],
         "vpp_interfaces_xconnect": ["vpp_interfaces_xconnect"],
         "vpp_acl": ["vpp_acl"],

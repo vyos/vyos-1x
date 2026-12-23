@@ -211,13 +211,18 @@ def verify_vpp_remove_xconnect_interface(config: dict):
 
 
 def verify_vpp_remove_bridge_interface(config: dict):
-    if not 'deleted' in config:
-        return
-    for bridge_member, bridge_iface in config.get('bridge_members').items():
-        if bridge_member == config.get('ifname'):
+    """Check that a removed interface or VLAN is not a bridge member"""
+    ifname = config['ifname']
+    removed_vlans = [f'{ifname}.{vif}' for vif in config.get('vif_remove', [])]
+    for member, bridges in config.get('bridge_members', {}).items():
+        removed = member in removed_vlans or (
+            'deleted' in config
+            and (member == ifname or member.startswith(f'{ifname}.'))
+        )
+        if removed:
             raise ConfigError(
-                f'interface "{bridge_member}" is still in use within "interfaces vpp bridge". '
-                f'Please remove it from "interfaces vpp bridge {bridge_iface}" before proceeding.'
+                f'interface "{member}" is still in use within "interfaces vpp bridge". '
+                f'Please remove it from "interfaces vpp bridge {", ".join(bridges)}" before proceeding.'
             )
 
 

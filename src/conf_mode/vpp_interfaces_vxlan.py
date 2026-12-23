@@ -119,6 +119,10 @@ def get_config(config=None) -> dict:
     if conf.exists(['vpp', 'acl']):
         set_dependents('vpp_acl', conf)
 
+    # Static ARP dependency
+    if 'static_arp' in config:
+        set_dependents('static_arp', conf)
+
     # A copy for the rollback: call_dependents() empties the list
     config['dependents'] = list(conf.dependency_list)
     return config
