@@ -133,17 +133,23 @@ class VPPShow:
     def _show_ipfix_collectors_formatted(self, data: typing.List[dict]) -> str:
         if not data:
             return 'No IPFIX collectors configured.'
-        table_data = [
-            {
-                'Collector': f"{d['collector_address']}:{d['collector_port']}",
-                'Source': d['src_address'],
-                'VRF': d['vrf_id'],
-                'MTU': d['path_mtu'],
-                'Template Intvl': d['template_interval'],
-                'UDP Cksum': 'on' if d['udp_checksum'] else 'off',
-            }
-            for d in data
-        ]
+        table_data = []
+        for d in data:
+            address = d['collector_address']
+            is_ipv6 = ':' in address
+            if is_ipv6:
+                address = f'[{address}]'
+            table_data.append(
+                {
+                    'Collector': f'{address}:{d["collector_port"]}',
+                    'Source': d['src_address'],
+                    'VRF': d['vrf_id'],
+                    'MTU': d['path_mtu'],
+                    'Template Intvl': d['template_interval'],
+                    # VPP always sets the UDP checksum towards an IPv6 collector
+                    'UDP Cksum': 'on' if d['udp_checksum'] or is_ipv6 else 'off',
+                }
+            )
         return tabulate(table_data, headers='keys', tablefmt='simple')
 
     def ipfix_collectors(self, raw: bool):

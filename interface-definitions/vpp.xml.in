@@ -61,7 +61,7 @@
               </leafNode>
               <leafNode name="udp-checksum">
                 <properties>
-                  <help>Allow UDP checksum</help>
+                  <help>Allow UDP checksum for IPv4 (always enabled for IPv6 collectors)</help>
                   <valueless/>
                 </properties>
               </leafNode>
