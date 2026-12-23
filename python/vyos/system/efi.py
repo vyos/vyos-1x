@@ -103,7 +103,7 @@ def sbat_read(path: str) -> dict[str, tuple[int, str]] | None:
                 break
         else:
             return None
-    except (OSError, StructError):
+    except (FileNotFoundError, StructError):
         return None
 
     entries = {}

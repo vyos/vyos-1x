@@ -76,6 +76,11 @@ class TestSbat(unittest.TestCase):
         self.assertIsNone(efi.sbat_read(self.write('b.efi', b'not a PE file')))
         self.assertIsNone(efi.sbat_read(f'{self.tmp.name}/missing.efi'))
 
+    def test_sbat_read_error_propagates(self):
+        # an unreadable installed binary must not pass as "no SBAT"
+        with self.assertRaises(OSError):
+            efi.sbat_read(self.tmp.name)
+
     def test_downgrade_by_generation(self):
         old = {'shim': (4, '1'), 'shim.debian': (1, '15.8')}
         self.assertTrue(efi.sbat_is_downgrade(old, {'shim': (3, '1'), 'shim.debian': (1, '15.9')}))
