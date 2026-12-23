@@ -21,6 +21,7 @@ from filecmp import cmp
 from vyos.system import disk
 from vyos.system import efi
 from vyos.system.image import is_live_boot
+from vyos.utils.boot import is_uefi_system
 
 
 class TestEfiBootloader(unittest.TestCase):
@@ -29,6 +30,8 @@ class TestEfiBootloader(unittest.TestCase):
             self.skipTest('signed shim is only handled on x86_64')
         if is_live_boot():
             self.skipTest('not an installed system')
+        if not is_uefi_system():
+            self.skipTest('ESPs are only mounted on UEFI boots')
         if not disk.find_esp():
             self.skipTest('no EFI system partition')
         # mounted read-only during boot on UEFI systems
