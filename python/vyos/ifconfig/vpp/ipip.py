@@ -95,6 +95,7 @@ class VPPIPIPInterface(Interface, VPPInterface):
 
             # Delete ipip interface
             self.delete_ipip()
+            self.check_removed()
 
     def update(self, config):
         # Add ipip interface

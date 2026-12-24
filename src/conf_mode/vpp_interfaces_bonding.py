@@ -17,6 +17,7 @@
 from vyos.config import Config
 from vyos.configdict import get_interface_dict
 from vyos.configdict import is_node_changed
+from vyos.configdep import called_as_dependent
 from vyos.configdep import set_dependents, call_dependents
 from vyos.configverify import verify_mtu_ipv6
 from vyos.configverify import verify_vlan_config
@@ -37,6 +38,8 @@ from vyos.vpp.config_verify import verify_vpp_interface_not_in_feature
 from vyos.vpp.utils import cli_ifaces_list
 from vyos.vpp.utils import vlan_members
 from vyos.vpp import status as vpp_status
+from vyos.vpp.interface_rollback import rollback
+from vyos.vpp.interface_rollback import running_config
 from vyos.vpp.state_check.interfaces import check_interfaces
 
 
@@ -64,19 +67,8 @@ def _get_bond_lb(lb_name: str) -> int:
     return lb_mapping.get(lb_name, 0)
 
 
-def get_config(config=None) -> dict:
-    """Get Bonding interface configuration
-
-    Args:
-        config (vyos.config.Config, optional): The VyOS configuration dictionary
-    Returns:
-        dict: Bonding interface configuration
-    """
-    if config:
-        conf = config
-    else:
-        conf = Config()
-
+def _interface_config(conf) -> dict:
+    """Get the Bonding interface dict from the session version of conf"""
     base = ['interfaces', 'vpp', 'bonding']
 
     ifname, config = get_interface_dict(conf, base)
@@ -135,16 +127,42 @@ def get_config(config=None) -> dict:
     # configured
     config['vlan_members'] = vlan_members(conf, iface_path)
 
-    # Dependency
     config['xconn_members'] = deps_xconnect_dict(conf)
+    config['bridge_members'] = deps_bridge_dict(conf)
+
+    return config
+
+
+def get_config(config=None) -> dict:
+    """Get Bonding interface configuration
+
+    Args:
+        config (vyos.config.Config, optional): The VyOS configuration dictionary
+    Returns:
+        dict: Bonding interface configuration
+    """
+    conf = config if config else Config()
+
+    config = _interface_config(conf)
+    if 'remove_vpp' in config:
+        return config
+
+    # The version before this commit, to go back to if the change fails
+    if 'new_interface' not in config and 'deleted' not in config:
+        config['previous'] = _interface_config(running_config(conf))
+
+    # Dependency
+    ifname = config['ifname']
+
     if ifname in config['xconn_members']:
         for xconn_iface in config['xconn_members'][ifname]:
             set_dependents('vpp_interfaces_xconnect', conf, xconn_iface)
 
-    config['bridge_members'] = deps_bridge_dict(conf)
-    if ifname in config['bridge_members']:
-        for bridge_iface in config['bridge_members'][ifname]:
-            set_dependents('vpp_interfaces_bridge', conf, bridge_iface)
+    # A bridge can also have a VLAN of the bond as a member
+    for member, bridges in config['bridge_members'].items():
+        if member == ifname or member.startswith(f'{ifname}.'):
+            for bridge_iface in bridges:
+                set_dependents('vpp_interfaces_bridge', conf, bridge_iface)
 
     # PPPoE dependency
     if any(i == ifname or i.startswith(f'{ifname}.') for i in config['pppoe_ifaces']):
@@ -164,6 +182,12 @@ def get_config(config=None) -> dict:
     if conf.exists(['vpp', 'ipfix']):
         set_dependents('vpp_ipfix', conf)
 
+    # Static ARP dependency
+    if 'static_arp' in config:
+        set_dependents('static_arp', conf)
+
+    # A copy for the rollback: call_dependents() empties the list
+    config['dependents'] = list(conf.dependency_list)
     return config
 
 
@@ -253,31 +277,35 @@ def apply(config):
     ifname = config.get('ifname')
     bond = VPPBondInterface(ifname, config)
 
-    if 'deleted' in config or 'rebuild_required' in config:
-        bond.remove()
-
     if 'deleted' in config:
+        bond.remove()
         vpp_status.clear_failure(ifname)
         return None
 
     try:
+        if 'rebuild_required' in config:
+            bond.remove()
         bond.update(config)
         # The interface and its VLANs must be in VPP with the configured
         # admin state; a difference fails the commit
         check_interfaces(bond.vpp, config)
+
+        call_dependents()
+
     except Exception as e:
         vpp_status.record_boot_failure(ifname, e)
-        # Remove only a new interface. An existing one stays in the running
-        # configuration, though remove() above may have taken it out of VPP
+        # vpp.py restores the whole previous VPP configuration itself
+        if called_as_dependent():
+            raise
+        # A new interface has no previous version: only remove it
         if 'new_interface' in config:
             bond.remove_after_failure()
-        else:
-            # Its dependents, e.g. bridge membership, may have gone with it
-            call_dependents()
-        raise
-    vpp_status.clear_failure(ifname)
+            raise
+        # Restore the previous version, then fail the commit
+        result = rollback(VPPBondInterface, config)
+        raise ConfigError(f'{vpp_status.unwrap_error(e)}. {result}') from e
 
-    call_dependents()
+    vpp_status.clear_failure(ifname)
 
     return None
 

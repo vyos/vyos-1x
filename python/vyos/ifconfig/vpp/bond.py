@@ -140,6 +140,7 @@ class VPPBondInterface(Interface, VPPInterface):
 
             # Delete bonding interface
             self.delete_bond()
+            self.check_removed()
 
             self.index = None
 
