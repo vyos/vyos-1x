@@ -121,7 +121,11 @@ def _version_lt(a: str, b: str) -> bool:
 
 
 def sbat_is_downgrade(installed: dict | None, candidate: dict | None) -> bool:
-    """Would replacing installed by candidate lower its SBAT level or version"""
+    """Would replacing installed by candidate lower its SBAT level
+
+    A lower generation of any common component is a downgrade, a higher one
+    is not. Only with equal generations is the vendor version compared.
+    """
     if not installed:
         return False
     if not candidate:
