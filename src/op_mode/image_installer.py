@@ -1248,19 +1248,25 @@ def update_efi_bootloader(squashfs: str, root_dir: str) -> None:
         Warning(MSG_WARN_NO_ESP)
         return
 
-    Path(DIR_ROOTFS_SRC).mkdir(mode=0o755, parents=True, exist_ok=True)
-    if not disk.partition_mount(squashfs, DIR_ROOTFS_SRC, 'squashfs'):
+    from os import rmdir
+    from tempfile import mkdtemp
+
+    # Outside DIR_INSTALLATION: cleanup() would rmtree() through chroot
+    # binds left behind by an interrupted or failed update.
+    rootfs = mkdtemp(prefix='vyos-rootfs-')
+    if not disk.partition_mount(squashfs, rootfs, 'squashfs'):
+        rmdir(rootfs)
         Warning(f'Could not mount {squashfs}. EFI boot loader was not updated.')
         return
     try:
-        missing = efi.missing_signed_binaries(DIR_ROOTFS_SRC)
+        missing = efi.missing_signed_binaries(rootfs)
         if missing:
             Warning(f'The new image lacks {", ".join(missing)}. '
                     'EFI boot loader was not updated.')
             return
 
         Path(f'{root_dir}/boot/efi').mkdir(exist_ok=True)
-        with efi.image_chroot(DIR_ROOTFS_SRC, f'{root_dir}/boot') as chroot:
+        with efi.image_chroot(rootfs, f'{root_dir}/boot') as chroot:
             for esp in esps:
                 try:
                     result = _update_esp(esp, chroot)
@@ -1277,7 +1283,11 @@ def update_efi_bootloader(squashfs: str, root_dir: str) -> None:
                 'Shim and GRUB on the EFI system partition may be outdated '
                 'or inconsistent. Check before rebooting.')
     finally:
-        disk.partition_umount(path=DIR_ROOTFS_SRC)
+        disk.partition_umount(path=rootfs)
+        try:
+            rmdir(rootfs)
+        except OSError as e:
+            Warning(f'Could not remove {rootfs}: {e}')
 
 
 @compat.grub_cfg_update
