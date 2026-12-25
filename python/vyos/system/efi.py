@@ -16,6 +16,7 @@
 """Signed shim/GRUB handling on the EFI system partition (ESP)"""
 
 import platform
+import re
 
 from contextlib import contextmanager
 from enum import Enum
@@ -168,6 +169,20 @@ def check_esp(esp_dir: str, rootfs: str) -> EspResult:
                 for dst, src in pairs):
         return EspResult.CURRENT
     return EspResult.OUTDATED
+
+
+def boot_entry_missing() -> bool:
+    """No firmware boot entry of the boot loader starts shim
+
+    False when the entries cannot be read, so nothing is rewritten on a guess.
+    """
+    try:
+        output = cmdl(['efibootmgr', '--verbose'])
+    except OSError:
+        return False
+    entry = re.compile(rf'Boot[0-9A-F]{{4}}\*?\s+{BOOTLOADER_ID}\s', re.I)
+    return not any(entry.match(line) and 'shimx64.efi' in line.lower()
+                   for line in output.splitlines())
 
 
 @contextmanager

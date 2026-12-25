@@ -176,6 +176,32 @@ class TestCheckEsp(unittest.TestCase):
                         'EFI/BOOT/BOOTX64.EFI': make_pe(grub_sbat(4, '99'))})
         self.assertEqual(self.check(), efi.EspResult.OUTDATED)
 
+class TestBootEntry(unittest.TestCase):
+    HEADER = 'BootCurrent: 0001\nBootOrder: 0003,0001\n'
+    SHIM = 'Boot0003* VyOS\tHD(2,GPT,1234,0x800,0x80000)/File(\\EFI\\VyOS\\shimx64.efi)\n'
+    GRUB = 'Boot0003* VyOS\tHD(2,GPT,1234,0x800,0x80000)/File(\\EFI\\VyOS\\grubx64.efi)\n'
+    OTHER = 'Boot0001* UEFI Misc Device\tPciRoot(0x0)/Pci(0x2,0x0)/File(\\EFI\\BOOT\\shimx64.efi)\n'
+
+    def missing(self, output: str) -> bool:
+        with patch.object(efi, 'cmdl', return_value=output):
+            return efi.boot_entry_missing()
+
+    def test_entry_starts_shim(self):
+        self.assertFalse(self.missing(self.HEADER + self.OTHER + self.SHIM))
+        self.assertFalse(self.missing(self.HEADER + self.SHIM.replace('/File(', '/').replace(')\n', '\n')))
+
+    def test_entry_starts_grub(self):
+        self.assertTrue(self.missing(self.HEADER + self.GRUB))
+
+    def test_no_entry(self):
+        # shim of another entry does not count
+        self.assertTrue(self.missing(self.HEADER + self.OTHER))
+
+    def test_unreadable(self):
+        with patch.object(efi, 'cmdl', side_effect=OSError(2, 'EFI variables are not supported')):
+            self.assertFalse(efi.boot_entry_missing())
+
+
 class TestEspMounted(unittest.TestCase):
     """Fallback path: the ESP is not mounted yet"""
 

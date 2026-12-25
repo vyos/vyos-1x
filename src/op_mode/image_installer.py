@@ -1216,8 +1216,12 @@ def _update_esp(esp: str, chroot: str) -> efi.EspResult:
     """Run grub-install of the image in chroot against an outdated ESP"""
     from vyos.utils.boot import is_uefi_system
 
+    uefi = is_uefi_system()
     with efi.esp_mounted(esp) as esp_dir:
         result = efi.check_esp(esp_dir, chroot)
+        # grub-install also writes the boot entry
+        if result == efi.EspResult.CURRENT and uefi and efi.boot_entry_missing():
+            result = efi.EspResult.OUTDATED
         if result != efi.EspResult.OUTDATED:
             return result
 
@@ -1225,7 +1229,7 @@ def _update_esp(esp: str, chroot: str) -> efi.EspResult:
         cmdl(['mount', '--bind', esp_dir, efi_dir])
         try:
             grub.install(disk.partition_parent(esp), '/boot/', '/boot/efi',
-                         chroot=chroot, nvram=is_uefi_system())
+                         chroot=chroot, nvram=uefi)
         finally:
             cmdl(['umount', efi_dir])
     return efi.EspResult.UPDATED
