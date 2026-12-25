@@ -14,6 +14,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+import re
 import unittest
 
 from base_vyostest_shim import VyOSUnitTestSHIM
@@ -39,6 +40,12 @@ class TestNAT66(VyOSUnitTestSHIM.TestCase):
         self.cli_commit()
         # always forward to base class
         super().tearDown()
+
+    def assert_commit_fails(self, message):
+        # commit output wraps long lines, match the words across any whitespace
+        pattern = r'\s+'.join(re.escape(word) for word in message.split())
+        with self.assertRaisesRegex(ConfigSessionError, pattern):
+            self.cli_commit()
 
     def test_firewall_group_dependence(self):
         address_group = 'smoketest_addr_dependence'
@@ -106,6 +113,39 @@ class TestNAT66(VyOSUnitTestSHIM.TestCase):
         ]
 
         self.verify_nftables(nftables_search, 'ip6 vyos_nat')
+
+    def test_source_nat66_interface_group(self):
+        interface_group = 'smoketest_ifaces'
+        interface_group_member = 'eth1'
+        source_prefix = 'fc00::/64'
+        translation_prefix = 'fc01::/64'
+
+        self.cli_set(['firewall', 'group', 'interface-group', interface_group, 'interface', interface_group_member])
+        self.cli_set(src_path + ['rule', '1', 'outbound-interface', 'group', interface_group])
+        self.cli_set(src_path + ['rule', '1', 'source', 'prefix', source_prefix])
+        self.cli_set(src_path + ['rule', '1', 'translation', 'address', translation_prefix])
+
+        self.cli_commit()
+
+        nftables_search = [
+            [f'set I_{interface_group}'],
+            [f'elements = {{ "{interface_group_member}" }}'],
+            [f'oifname @I_{interface_group}', f'ip6 saddr {source_prefix}', f'snat prefix to {translation_prefix}'],
+        ]
+
+        self.verify_nftables(nftables_search, 'ip6 vyos_nat')
+
+        # interface name and interface group are mutually exclusive
+        self.cli_set(src_path + ['rule', '1', 'outbound-interface', 'name', interface_group_member])
+        self.assert_commit_fails('cannot specify both interface group and interface name')
+        self.cli_delete(src_path + ['rule', '1', 'outbound-interface', 'name'])
+
+        # an unknown interface group must be rejected
+        self.cli_set(src_path + ['rule', '2', 'outbound-interface', 'group', 'smoketest_missing'])
+        self.assert_commit_fails('Invalid interface group "smoketest_missing" on source nat66 rule')
+        self.cli_delete(src_path + ['rule', '2'])
+
+        self.cli_delete(['firewall'])
 
     def test_destination_nat66(self):
         destination_address = 'fc00::1'
@@ -180,6 +220,39 @@ class TestNAT66(VyOSUnitTestSHIM.TestCase):
         ]
 
         self.verify_nftables(nftables_search, 'ip6 vyos_nat')
+
+    def test_destination_nat66_interface_group(self):
+        interface_group = 'smoketest_ifaces'
+        interface_group_member = 'eth1'
+        destination_address = 'fc00::1'
+        translation_address = 'fc01::1'
+
+        self.cli_set(['firewall', 'group', 'interface-group', interface_group, 'interface', interface_group_member])
+        self.cli_set(dst_path + ['rule', '1', 'inbound-interface', 'group', interface_group])
+        self.cli_set(dst_path + ['rule', '1', 'destination', 'address', destination_address])
+        self.cli_set(dst_path + ['rule', '1', 'translation', 'address', translation_address])
+
+        self.cli_commit()
+
+        nftables_search = [
+            [f'set I_{interface_group}'],
+            [f'elements = {{ "{interface_group_member}" }}'],
+            [f'iifname @I_{interface_group}', f'ip6 daddr {destination_address}', f'dnat to {translation_address}'],
+        ]
+
+        self.verify_nftables(nftables_search, 'ip6 vyos_nat')
+
+        # interface name and interface group are mutually exclusive
+        self.cli_set(dst_path + ['rule', '1', 'inbound-interface', 'name', interface_group_member])
+        self.assert_commit_fails('cannot specify both interface group and interface name')
+        self.cli_delete(dst_path + ['rule', '1', 'inbound-interface', 'name'])
+
+        # an unknown interface group must be rejected
+        self.cli_set(dst_path + ['rule', '2', 'inbound-interface', 'group', 'smoketest_missing'])
+        self.assert_commit_fails('Invalid interface group "smoketest_missing" on destination nat66 rule')
+        self.cli_delete(dst_path + ['rule', '2'])
+
+        self.cli_delete(['firewall'])
 
     def test_destination_nat66_network_group(self):
         address_group = 'smoketest_addr'
