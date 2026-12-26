@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+#
+# Copyright VyOS maintainers and contributors <maintainers@vyos.io>
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License version 2 or later as
+# published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+#
+# Part of the VPP reboot test, run by 'make test-vpp-reboot' in vyos-build.
+# Checks that the committed configuration is complete in the kernel and VPP and
+# records the state, and after a reboot checks that the system got back to
+# exactly that state. Both times it also checks the VPP log since boot for errors.
+#
+#   vpp-state save <file>      check and record the state right after commit
+#   vpp-state compare <file>   wait until the state matches the recorded one
+
+import argparse
+import json
+import re
+import sys
+import time
+
+from vyos.configquery import ConfigTreeQuery
+from vyos.utils.dict import dict_search
+from vyos.utils.process import cmdl
+from vyos.utils.process import ip_cmd
+from vyos.utils.process import popen
+from vyos.vpp.state_check.interfaces import _cli_path
+from vyos.vpp.state_check.interfaces import desired_interfaces
+from vyos.vpp.utils import vpp_iface_name_transform
+
+# Seconds to wait for the boot to finish and the state to settle
+TIMEOUT = 300
+# The WiFi simulation radios (hwsim0, wlan*) come from the 'modprobe
+# mac80211_hwsim' check-qemu-install runs after its first login: that module is
+# not loaded again at boot
+SKIP_LINKS = ('hwsim', 'wlan')
+# VPP side of the LCP pairs (tap4096, tun4101, tap4097.100): numbered in
+# creation order, which differs between a commit and a boot. The pairs are
+# compared by kernel name in vpp_lcp_pairs instead
+LCP_HOST = re.compile(r'^(tap|tun)\d+(\.\d+)*$')
+# VPP crashed or stopped with an error
+LOG_FATAL = re.compile(r'received signal SIG(SEGV|ABRT|BUS|ILL|FPE)|'
+                       r'vpp\.service: Failed with result')
+# Logged as errors at every start for plugins that are not loaded
+LOG_IGNORE = re.compile(r'vat-plug/load: .* plugin not loaded')
+# Time, host name and PID, dropped to recognise repeated messages
+LOG_PREFIX = re.compile(r'^\[\s*[\d.]+\]\s+\S+\s+([^:\[]+)(?:\[\d+\])?:')
+# 'vpp' config path with the interfaces -> how the VPP feature on them starts
+FEATURES = {
+    'acl.mac.interface': 'ip4-inacl',
+    'ipfix.interface': 'flowprobe-',
+    'nat.cgnat.interface.inside': 'det44-in2out',
+    'nat.cgnat.interface.outside': 'det44-out2in',
+    'nat.nat44.interface.inside': 'nat44-in2out',
+    'nat.nat44.interface.outside': 'nat44-out2in',
+    'sflow.interface': 'sflow',
+}
+
+
+def run(cmd, timeout=60):
+    # An exit code other than 0 is normal, e.g. when VPP is not running
+    return popen(f'timeout {timeout} {cmd}')[0]
+
+
+def vppctl(cmd):
+    # Raises OSError if VPP does not answer: an empty output would look like
+    # nothing is configured
+    return cmdl(['timeout', '60', 'vppctl'] + cmd.split())
+
+
+def lines(text):
+    return [l.rstrip() for l in text.splitlines() if l.strip()]
+
+
+def kernel_links():
+    links = {}
+    for link in ip_cmd('link show'):
+        name = link.get('ifname', '')
+        if name.startswith(SKIP_LINKS):
+            continue
+        links[name] = {
+            'admin_up': 'UP' in link.get('flags', []),
+            'mtu': link.get('mtu'),
+            'master': link.get('master'),
+        }
+    return links
+
+
+def kernel_addresses():
+    addrs = {}
+    for link in ip_cmd('addr show'):
+        name = link.get('ifname', '')
+        if name.startswith(SKIP_LINKS):
+            continue
+        found = sorted(f"{a['local']}/{a['prefixlen']}"
+                       for a in link.get('addr_info', [])
+                       if a.get('scope') == 'global')
+        if found:
+            addrs[name] = found
+    return addrs
+
+
+def vpp_interfaces():
+    # Name  Idx  State  MTU (L3/IP4/IP6/MPLS)  Counter  Count
+    result = {}
+    for l in lines(vppctl('show interface')):
+        m = re.match(r'^(\S+)\s+\d+\s+(up|down)\s+(\S+)', l)
+        if m and not LCP_HOST.match(m.group(1)):
+            result[m.group(1)] = {'state': m.group(2), 'mtu': m.group(3)}
+    return result
+
+
+def vpp_addresses():
+    result = {}
+    current = None
+    for l in lines(vppctl('show interface address')):
+        m = re.match(r'^(\S+) \((up|dn|down)\):', l)
+        if m:
+            current = m.group(1)
+            result[current] = []
+        elif current and l.startswith(' '):
+            result[current].append(l.strip())
+    return {k: sorted(v) for k, v in result.items() if not LCP_HOST.match(k)}
+
+
+def vpp_hardware():
+    # The header line of each interface carries its link state, followed by
+    # the rx/tx queue and descriptor counts
+    result = {}
+    current = None
+    for l in lines(vppctl('show hardware-interfaces')):
+        m = re.match(r'^(\S+)\s+\d+\s+(up|down)\s+', l)
+        if m:
+            current = m.group(1)
+            result[current] = {'link': m.group(2)}
+            continue
+        m = re.match(r'^\s+(rx|tx): queues (\d+).*?desc (\d+)', l)
+        if current and m:
+            result[current][m.group(1)] = {'queues': m.group(2), 'desc': m.group(3)}
+    return {k: v for k, v in result.items() if not LCP_HOST.match(k)}
+
+
+def vpp_lcp_pairs():
+    # itf-pair: [0] eth1 tap4096 eth1 5 type tap netns ...
+    pairs = {}
+    for l in lines(vppctl('show lcp')):
+        m = re.match(r'^itf-pair:\s*\[\d+\]\s+(\S+)\s+\S+\s+(\S+)\s+\d+\s+type\s+(\S+)', l)
+        if m:
+            pairs[m.group(2)] = {'vpp': m.group(1), 'type': m.group(3)}
+    return pairs
+
+
+def vpp_threads():
+    return [m.group(1) for m in (re.match(r'^\d+\s+(\S+)', l)
+                                 for l in lines(vppctl('show threads'))) if m]
+
+
+def vpp_features(interfaces):
+    # Each arc is listed with the features on it, or 'none configured'
+    result = {}
+    for name in interfaces:
+        found = {l.strip() for l in lines(vppctl(f'show interface features {name}'))}
+        result[name] = sorted(found - {'none configured'})
+    return result
+
+
+def snapshot():
+    vpp_ifaces = vpp_interfaces()
+    return {
+        'kernel_links': kernel_links(),
+        'kernel_addresses': kernel_addresses(),
+        'vpp_interfaces': vpp_ifaces,
+        'vpp_addresses': vpp_addresses(),
+        'vpp_hardware': vpp_hardware(),
+        'vpp_lcp_pairs': vpp_lcp_pairs(),
+        'vpp_threads': vpp_threads(),
+        # e.g. 'l3 eth1', 'l2 bridge loop2 bd_id 1 shg 0'
+        'vpp_l2_mode': sorted(l for l in lines(vppctl('show mode'))
+                              if not LCP_HOST.match(l.split()[1])),
+        'vpp_features': vpp_features(vpp_ifaces),
+        'vpp_nat44_interfaces': sorted(lines(vppctl('show nat44 interfaces'))),
+        'vpp_nat44_static': sorted(lines(vppctl('show nat44 static mappings'))),
+        'vpp_det44_interfaces': sorted(lines(vppctl('show det44 interfaces'))),
+    }
+
+
+def expected_features(vpp_config):
+    """ List of (interface, feature) the configuration asks for """
+    result = []
+    for path, feature in FEATURES.items():
+        result += [(name, feature) for name in dict_search(path, vpp_config) or []]
+    for name, acl in (dict_search('acl.ip.interface', vpp_config) or {}).items():
+        if 'input' in acl:
+            result.append((name, 'acl-plugin-in-ip4'))
+        if 'output' in acl:
+            result.append((name, 'acl-plugin-out-ip4'))
+    return result
+
+
+def expected_l2(vpp_ifaces):
+    """ List of (bridge or xconnect, member, start of its line in 'show mode')
+        the configuration asks for """
+    result = []
+    for name, bridge in vpp_ifaces.get('bridge', {}).items():
+        bd_id = name.removeprefix('vppbr')
+        for member in dict_search('member.interface', bridge) or []:
+            vpp_name = vpp_iface_name_transform(member)
+            result.append((name, member, f'l2 bridge {vpp_name} bd_id {bd_id}'))
+    for name, xconnect in vpp_ifaces.get('xconnect', {}).items():
+        first, second = dict_search('member.interface', xconnect)
+        for member, peer in ((first, second), (second, first)):
+            vpp_name = vpp_iface_name_transform(member)
+            vpp_peer = vpp_iface_name_transform(peer)
+            result.append((name, member, f'l2 xconnect {vpp_name} {vpp_peer}'))
+    return result
+
+
+def check_config(config, state):
+    """ List of what is configured but missing in the state. ACL and NAT rules
+        are not checked, only that the feature is on the interface """
+    errors = []
+    for iface in desired_interfaces(config):
+        name = iface.kernel_name
+        if iface.vpp_name not in state['vpp_interfaces']:
+            errors.append(f'{name}: configured but missing in VPP')
+            continue
+        if name not in state['kernel_links']:
+            errors.append(f'{name}: configured but missing in the kernel')
+            continue
+        want = 'up' if iface.admin_up else 'down'
+        in_vpp = state['vpp_interfaces'][iface.vpp_name]['state']
+        in_kernel = 'up' if state['kernel_links'][name]['admin_up'] else 'down'
+        if in_vpp != want:
+            errors.append(f'{name}: configured {want} but {in_vpp} in VPP')
+        if in_kernel != want:
+            errors.append(f'{name}: configured {want} but {in_kernel} in the kernel')
+        # e.g. 'L3 192.0.2.1/24'
+        vpp_addrs = [l.split()[1] for l in state['vpp_addresses'].get(iface.vpp_name, [])]
+        kernel_addrs = state['kernel_addresses'].get(name, [])
+        for addr in config.return_effective_values(_cli_path(config, name) + ['address']):
+            if addr not in vpp_addrs:
+                errors.append(f'{name}: address {addr} is configured but missing in VPP')
+            if addr not in kernel_addrs:
+                errors.append(f'{name}: address {addr} is configured but missing in the kernel')
+
+    vpp_config = config.get_config_dict(['vpp'], effective=True, get_first_key=True,
+                                        no_tag_node_value_mangle=True)
+    for name, feature in expected_features(vpp_config):
+        found = state['vpp_features'].get(vpp_iface_name_transform(name), [])
+        if not any(f.startswith(feature) for f in found):
+            errors.append(f'{name}: feature {feature} is configured but missing in VPP')
+
+    vpp_ifaces = config.get_config_dict(['interfaces', 'vpp'], effective=True,
+                                        get_first_key=True,
+                                        no_tag_node_value_mangle=True)
+    for name, member, mode in expected_l2(vpp_ifaces):
+        if not any(f'{l} '.startswith(f'{mode} ') for l in state['vpp_l2_mode']):
+            errors.append(f'{name}: member {member} is configured but missing in VPP')
+    return errors
+
+
+def journal(options=''):
+    return lines(run('journalctl -b -u vpp --no-pager -q -o short-monotonic '
+                     f'{options}'))
+
+
+def check_logs():
+    """ Returns the VPP messages since boot that fail the test, and the other
+        ones logged with priority error or higher. Repeated messages are listed
+        once """
+    log = journal()
+    if not log:
+        return ['no VPP messages in the journal'], []
+    fatal = {}
+    for i, l in enumerate(log):
+        if LOG_FATAL.search(l):
+            # The lines that follow have the details, e.g. the backtrace
+            fatal.setdefault(LOG_PREFIX.sub(r'\1:', l), '\n    '.join(log[i:i + 20]))
+    other = {}
+    for l in journal('-p err'):
+        if LOG_FATAL.search(l):
+            # Logged after the first read
+            fatal.setdefault(LOG_PREFIX.sub(r'\1:', l), l)
+        elif not LOG_IGNORE.search(l):
+            other.setdefault(LOG_PREFIX.sub(r'\1:', l), l)
+    return list(fatal.values()), list(other.values())
+
+
+def diff(saved, current, path=''):
+    """ Readable list of what differs between two snapshots """
+    if isinstance(saved, dict) and isinstance(current, dict):
+        out = []
+        for key in sorted(set(saved) | set(current)):
+            sub = f'{path}.{key}' if path else key
+            if key not in current:
+                out.append(f'{sub}: missing after reboot (was {json.dumps(saved[key])})')
+            elif key not in saved:
+                out.append(f'{sub}: new after reboot ({json.dumps(current[key])})')
+            else:
+                out.extend(diff(saved[key], current[key], sub))
+        return out
+    if saved != current:
+        return [f'{path}: was {json.dumps(saved)}, now {json.dumps(current)}']
+    return []
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('action', choices=['save', 'compare'])
+    parser.add_argument('file')
+    args = parser.parse_args()
+
+    deadline = time.time() + TIMEOUT
+    # Boot continues after the login prompt shows up
+    if args.action == 'compare':
+        run('systemctl is-system-running --wait', timeout=TIMEOUT)
+        with open(args.file) as f:
+            saved = json.load(f)
+    else:
+        config = ConfigTreeQuery().config
+
+    state = previous = None
+    while True:
+        try:
+            state = snapshot()
+            if args.action == 'compare':
+                errors = diff(saved, state)
+            else:
+                errors = check_config(config, state)
+        except OSError as e:
+            # VPP is not running or does not answer
+            errors = [str(e)]
+        settled = not errors
+        if args.action == 'save':
+            # Record only once two snapshots in a row agree
+            settled = settled and state == previous
+        if settled or time.time() > deadline:
+            break
+        previous = state
+        time.sleep(10)
+
+    if not settled and not errors:
+        errors = ['state did not settle']
+
+    fatal, other = check_logs()
+    errors += [f'log: {l}' for l in fatal]
+    # Reported only: VPP also logs harmless messages as errors
+    for l in other:
+        print(f'VPP-LOG: {l}')
+
+    if errors:
+        print('VPP-STATE-FAILED')
+        for e in errors:
+            print(f'  {e}')
+        return 1
+
+    if args.action == 'save':
+        with open(args.file, 'w') as f:
+            json.dump(state, f, indent=1, sort_keys=True)
+    print('VPP-STATE-OK')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

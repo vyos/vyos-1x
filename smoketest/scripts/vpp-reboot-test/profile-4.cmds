@@ -1,0 +1,29 @@
+# Profile 4: subinterfaces, virtual and tunnel interfaces
+# eth2 and eth3 are the only virtio NICs left for the bond
+set vpp settings interface eth2
+set vpp settings interface eth3
+set interfaces vpp bonding vppbond0 member interface eth2
+set interfaces vpp bonding vppbond0 member interface eth3
+set interfaces vpp bonding vppbond0 mode 802.3ad
+set interfaces vpp bonding vppbond0 hash-policy layer3+4
+set interfaces vpp bonding vppbond0 vif 500 address 10.50.0.1/24
+set interfaces vpp gre vppgre1 source-address 192.0.2.1
+set interfaces vpp gre vppgre1 remote 192.0.2.254
+set interfaces vpp gre vppgre1 address 10.60.0.1/31
+set interfaces vpp gre vppgre2 source-address 192.0.2.1
+set interfaces vpp gre vppgre2 remote 192.0.2.250
+set interfaces vpp gre vppgre2 tunnel-type teb
+set interfaces vpp ipip vppipip1 source-address 192.0.2.1
+set interfaces vpp ipip vppipip1 remote 192.0.2.253
+set interfaces vpp ipip vppipip1 address 10.61.0.1/31
+set interfaces vpp vxlan vppvxlan10 source-address 192.0.2.1
+set interfaces vpp vxlan vppvxlan10 remote 192.0.2.252
+set interfaces vpp vxlan vppvxlan10 vni 10
+set interfaces vpp vxlan vppvxlan20 source-address 192.0.2.1
+set interfaces vpp vxlan vppvxlan20 remote 192.0.2.251
+set interfaces vpp vxlan vppvxlan20 vni 20
+set interfaces vpp loopback vpplo2
+set interfaces vpp bridge vppbr1 member interface vppvxlan10
+set interfaces vpp bridge vppbr1 member interface vpplo2
+set interfaces vpp xconnect vppxcon1 member interface vppvxlan20
+set interfaces vpp xconnect vppxcon1 member interface vppgre2
