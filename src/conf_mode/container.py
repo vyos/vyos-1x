@@ -17,6 +17,8 @@ import os
 from decimal import Decimal
 from ipaddress import ip_address
 from ipaddress import ip_network
+from itertools import combinations
+from time import time
 
 import psutil
 from vyos.base import Warning
@@ -34,6 +36,7 @@ from vyos.utils.configfs import add_cli_node
 from vyos.utils.cpu import get_core_count
 from vyos.utils.dict import dict_search
 from vyos.utils.process import cmdl
+from vyos.utils.process import rc_cmd
 from vyos.utils.process import run
 from vyos.utils.network import gen_mac
 from vyos.utils.network import get_host_identity
@@ -53,6 +56,11 @@ config_containers = '/etc/containers/containers.conf'
 config_registry = '/etc/containers/registries.conf'
 config_storage = '/etc/containers/storage.conf'
 quadlet_unit_path = '/run/containers/systemd'
+# Subnet of podman's built-in default network (stock: 10.88.0.0/16, T9847).
+# VyOS never attaches a container to it, but podman refuses to create any
+# network overlapping it, so it is moved to the last /30 of 198.18.0.0/15,
+# reserved for benchmarking by RFC 2544 and unlikely in a production config.
+podman_default_subnet = '198.19.255.252/30'
 
 
 def _cmdl(command):
@@ -306,6 +314,7 @@ def verify(container):
 
     # Add new network
     if 'network' in container:
+        all_prefixes = []
         for network, network_config in container['network'].items():
             net_dict = {'ipv4_pfx_len': 0, 'ipv6_pfx_len': 0, 'ipv4_gateway_len': 0, 'ipv6_gateway_len': 0}
 
@@ -313,8 +322,13 @@ def verify(container):
             if 'prefix' not in network_config:
                 raise ConfigError(f'prefix for network "{network}" must be defined!')
 
+            is_bridge = dict_search('type.macvlan', network_config) is None
             for prefix in network_config['prefix']:
+                all_prefixes.append((network, ip_network(prefix), is_bridge))
                 if is_ipv4(prefix):
+                    if ip_network(prefix).overlaps(ip_network(podman_default_subnet)):
+                        raise ConfigError(f'Prefix "{prefix}" of network "{network}" overlaps '
+                                          f'"{podman_default_subnet}" reserved for podman!')
                     net_dict['ipv4_pfx_len'] += 1
                     net_dict['ipv4_prefix'] = prefix
                 elif is_ipv6(prefix):
@@ -363,6 +377,13 @@ def verify(container):
 
             # Verify VRF exists
             verify_vrf(network_config)
+
+        # podman refuses to create a bridge network overlapping a network it
+        # already knows; overlapping macvlan networks are left alone
+        for (net_a, pfx_a, bridge_a), (net_b, pfx_b, bridge_b) in combinations(all_prefixes, 2):
+            if net_a != net_b and (bridge_a or bridge_b) and pfx_a.overlaps(pfx_b):
+                raise ConfigError(f'Prefix "{pfx_a}" of network "{net_a}" overlaps '
+                                  f'prefix "{pfx_b}" of network "{net_b}"!')
 
     # A network attached to a container cannot be deleted
     if {'network_remove', 'name'} <= set(container):
@@ -644,7 +665,8 @@ def generate(container):
                 os.unlink(file)
         return None
 
-    render(config_containers, 'container/containers.conf.j2', container)
+    render(config_containers, 'container/containers.conf.j2',
+           container | {'podman_default_subnet': podman_default_subnet})
     render(config_registry, 'container/registries.conf.j2', container)
 
     if 'network' in container:
@@ -701,7 +723,20 @@ def apply(container):
                 continue
 
             if 'container_restart' in container and name in container['container_restart']:
-                cmdl(['systemctl', 'restart', f'vyos-container-{name}'])
+                since = int(time())
+                try:
+                    cmdl(['systemctl', 'restart', f'vyos-container-{name}'])
+                except OSError:
+                    # The cause is often logged by the network unit the
+                    # container depends on, not by the container unit itself
+                    units = [f'vyos-container-{name}']
+                    units += [f'vyos-{n}-network' for n in container_config.get('network', {})]
+                    journal = ['journalctl', '--no-pager', '--quiet', '--output=cat',
+                               '--lines=20', f'--since=@{since}']
+                    for unit in units:
+                        journal += ['--unit', unit]
+                    _, log = rc_cmd(journal)
+                    raise ConfigError(f'Container "{name}" failed to start:\n{log}')
 
     # Re-Start network and assign it to given VRF if requested.
     restart_network(container)
