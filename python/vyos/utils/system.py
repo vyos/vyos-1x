@@ -184,15 +184,19 @@ def get_secure_boot_state() -> bool:
     tmp = cmdl(['mokutil', '--sb-state'], expect=[0, 255])
     return bool('enabled' in tmp)
 
-def get_secure_boot_signatures(image: str='/boot/vmlinuz') -> list:
+def get_secure_boot_signatures(image: str=None) -> list:
     """
     Return the Authenticode signatures of the given EFI binary or Linux Kernel
-    image. Every signature is a list of its certificates, each a dictionary
-    with the keys "issuer" and "subject", ordered signing certificate first
-    followed by its issuers up the chain. Returns an empty list if the image
-    is unsigned or the signatures could not be read.
+    image (default: the running kernel). Every signature is a list of its
+    certificates, each a dictionary with the keys "issuer" and "subject",
+    ordered signing certificate first followed by its issuers up the chain.
+    Returns an empty list if the image is unsigned or the signatures could not
+    be read.
     """
+    from vyos.utils.boot import boot_image_file
     from vyos.utils.process import cmdl
+    if image is None:
+        image = boot_image_file('vmlinuz')
     try:
         tmp = cmdl(['sbverify', '--list', image])
     except OSError:
@@ -231,10 +235,10 @@ def get_secure_boot_signatures(image: str='/boot/vmlinuz') -> list:
 
     return [signature for signature in signatures if signature]
 
-def get_secure_boot_certificates(kernel: str='/boot/vmlinuz') -> list:
+def get_secure_boot_certificates(kernel: str=None) -> list:
     """
     Return the certificates of all signatures of the given Linux Kernel image
-    as one flat list, see get_secure_boot_signatures()
+    (default: the running one) as one flat list, see get_secure_boot_signatures()
     """
     return [cert for sig in get_secure_boot_signatures(kernel) for cert in sig]
 
