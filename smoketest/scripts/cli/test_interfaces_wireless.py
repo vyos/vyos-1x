@@ -557,6 +557,38 @@ class WirelessInterfaceTest(BasicInterfaceTest.TestCase):
         # Check for running process
         self.assertTrue(process_named_running('hostapd'))
 
+    def test_wireless_hostapd_wep_config(self):
+        interface = self._interfaces[1]  # wlan1
+        wep_keys = [
+            '0123456789',
+            'abcdefabcdefabcdefabcdefab',
+            '0123456789abcdef0123456789abcdef',
+            '2222222222',
+            '3333333333',
+        ]
+
+        self.cli_set(self._base_path + [interface, 'ssid', 'VyOS-WEP'])
+        self.cli_set(self._base_path + [interface, 'type', 'access-point'])
+        self.cli_set(self._base_path + [interface, 'channel', '1'])
+        for key in wep_keys:
+            self.cli_set(self._base_path + [interface, 'security', 'wep', 'key', key])
+
+        # No more than 4 WEP keys
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+        self.cli_delete(
+            self._base_path + [interface, 'security', 'wep', 'key', wep_keys[-1]]
+        )
+        self.cli_commit()
+
+        hostapd_conf = read_file(f'/run/hostapd/{interface}.conf')
+        for index, key in enumerate(wep_keys[:4]):
+            self.assertIn(f'wep_key{index}={key}', hostapd_conf)
+        self.assertNotIn('wep_key4', hostapd_conf)
+
+        # Check for running process
+        self.assertTrue(process_named_running('hostapd'))
+
     def test_wireless_access_point_bridge(self):
         interface = self._interfaces[1] # wlan1
         ssid = 'VyOS-Test'
