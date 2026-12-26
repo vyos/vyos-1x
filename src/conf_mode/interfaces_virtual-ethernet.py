@@ -23,6 +23,7 @@ from vyos.configdict import get_interface_dict
 from vyos.configdict import is_vrf_changed
 from vyos.configverify import verify_address
 from vyos.configverify import verify_bridge_delete
+from vyos.configverify import verify_vlan_qos_config
 from vyos.configverify import verify_vrf
 from vyos.configverify import verify_mtu_ipv6
 from vyos.ifconfig import VethIf
@@ -75,6 +76,7 @@ def verify(veth):
     verify_vrf(veth)
     verify_mtu_ipv6(veth)
     verify_address(veth)
+    verify_vlan_qos_config(veth)
 
     if 'peer_name' not in veth:
         raise ConfigError(f'Remote peer name must be set for "{veth["ifname"]}"!')

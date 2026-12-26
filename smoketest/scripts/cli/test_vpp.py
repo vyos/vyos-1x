@@ -2957,9 +2957,9 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         self.assertTrue(mpls_feature_enabled(vpp_vlan))
         self.assertTrue(mpls_feature_enabled(lcp_tap_name(vpp_vlan)))
 
-    def test_32_3_mpls_nic_vlan_recreated_by_update(self):
-        # a change of the QoS mapping makes the update delete the VLAN and
-        # create it again, MPLS has to be on for the new VLAN
+    def test_32_3_mpls_nic_vlan_qos_change(self):
+        # a change of the QoS mapping is made on the running VLAN, the VLAN
+        # stays and MPLS stays on
         vlan = f'{interface}.10'
         vpp_vlan = vpp_iface_name_transform(vlan)
         vlan_path = ['interfaces', 'ethernet', interface, 'vif', '10']
@@ -2986,14 +2986,14 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         self.assertTrue(mpls_feature_enabled(vpp_vlan))
 
         # the kernel mapping was changed behind the configuration, the update
-        # creates the VLAN again and MPLS has to come back
+        # sets it back on the same VLAN
         rc, out = rc_cmd(f'sudo ip link set dev {vlan} type vlan ingress-qos-map 5:5')
         self.assertEqual(rc, 0, out)
         self.cli_set(['interfaces', 'ethernet', interface, 'description', 'drift'])
         self.cli_commit()
         self.assertTrue(mpls_feature_enabled(vpp_vlan))
 
-        # a mapping that is removed or added needs a new VLAN as well
+        # a mapping that is removed or added is made on the same VLAN as well
         self.cli_delete(vlan_path + ['ingress-qos'])
         self.cli_commit()
         self.assertTrue(mpls_feature_enabled(vpp_vlan))

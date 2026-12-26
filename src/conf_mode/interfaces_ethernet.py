@@ -43,7 +43,6 @@ from vyos.netlink import coalesce
 from vyos.ifconfig import EthernetIf
 from vyos.ifconfig import BondIf
 from vyos.ifconfig import Interface
-from vyos.ifconfig.interface import vlan_qos_changed
 from vyos.utils.dict import dict_search
 from vyos.utils.dict import dict_to_paths_values
 from vyos.utils.dict import dict_set
@@ -596,18 +595,8 @@ def apply(ethernet):
     ifname = ethernet['ifname']
 
     if 'mpls_off_vlans' in ethernet and is_systemd_service_running('vpp.service'):
-        # the update also creates a VLAN again when its QoS differs from the
-        # kernel, only the kernel state tells, the update uses the same check
-        vlans = [
-            *ethernet['mpls_off_vlans'],
-            *[
-                f'{ifname}.{vif_id}'
-                for vif_id, vif in ethernet.get('vif', {}).items()
-                if vlan_qos_changed(f'{ifname}.{vif_id}', vif)
-            ],
-        ]
         vpp_api = VPPControl()
-        for vlan in vlans:
+        for vlan in ethernet['mpls_off_vlans']:
             vpp_api.disable_mpls(vlan)
 
     e = EthernetIf(ifname)
