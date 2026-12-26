@@ -81,7 +81,7 @@ def verify(nat):
                             interface_name = interface_name[1:]
                         if not interface_exists(interface_name):
                             Warning(f'Interface "{interface_name}" for source NAT66 rule "{rule}" does not exist!')
-                else:
+                elif 'group' in config['outbound_interface']:
                     group_name = config['outbound_interface']['group']
                     if group_name[0] == '!':
                         group_name = group_name[1:]
@@ -126,7 +126,7 @@ def verify(nat):
                             interface_name = interface_name[1:]
                         if not interface_exists(interface_name):
                             Warning(f'Interface "{interface_name}" for destination NAT66 rule "{rule}" does not exist!')
-                else:
+                elif 'group' in config['inbound_interface']:
                     group_name = config['inbound_interface']['group']
                     if group_name[0] == '!':
                         group_name = group_name[1:]
