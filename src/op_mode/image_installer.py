@@ -21,6 +21,7 @@ from argparse import ArgumentParser
 from argparse import Namespace
 from pathlib import Path
 from shutil import copy
+from shutil import copy2
 from shutil import chown
 from shutil import rmtree
 from shutil import copytree
@@ -380,7 +381,7 @@ def search_previous_installation(disks: list[str]) -> None:
 def copy_regular_file(src: str, dst: str) -> None:
     """Skip sockets and FIFOs, on which copytree() would fail"""
     if Path(src).is_file():
-        copy(src, dst)
+        copy2(src, dst)
 
 
 def read_ids(path: str) -> dict[str, int]:

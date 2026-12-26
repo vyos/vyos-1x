@@ -134,6 +134,12 @@ class TestImageInstallerConfigCopy(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'vyattacfg'):
             self.installer.copy_config_tree(self.src, self.dst, ids, ids)
 
+    def test_files_keep_their_mtime(self):
+        (self.src / 'file').touch()
+        os.utime(self.src / 'file', (1_000_000_000, 1_000_000_000))
+        self.copy()
+        self.assertEqual(os.stat(self.dst / 'file').st_mtime, 1_000_000_000)
+
     def test_sockets_and_fifos_are_skipped(self):
         os.mkfifo(self.src / 'fifo')
         with socket.socket(socket.AF_UNIX) as sock:
