@@ -53,6 +53,29 @@ def override_element(lst: list):
     parent = first_element.getparent()
     parent.replace(first_element, final_element)
 
+    # The reference tree takes the properties of the last node instance, so a
+    # node left with only the help override would wipe everything else
+    for element in lst[1:]:
+        properties = element.getparent()
+        if [c for c in properties if isinstance(c.tag, str) and c.tag != 'help']:
+            continue
+        node = properties.getparent()
+        node.remove(properties)
+        if [c for c in node if isinstance(c.tag, str)]:
+            continue
+        children = node.getparent()
+        children.remove(node)
+        clear_empty_path(children)
+
+
+def clear_empty_path(el):
+    # on the odd chance of interleaved comments
+    tmp = [l for l in el if isinstance(l.tag, str)]
+    if not tmp:
+        p = el.getparent()
+        p.remove(el)
+        clear_empty_path(p)
+
 
 def collect_and_override(dir_name):
     # pylint: disable=too-many-locals,c-extension-no-member

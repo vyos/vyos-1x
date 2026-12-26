@@ -653,6 +653,55 @@ class TestFirewall(VyOSUnitTestSHIM.TestCase):
 
         self.verify_nftables(nftables_search, 'ip vyos_filter')
 
+    def test_interface_group_vrf(self):
+        vrf = 'smoketest-vrf'
+        vrf_nested = 'smoketest-vrf1'
+        group = 'smoketest_if'
+        group_nested = 'smoketest_if1'
+        group_path = ['firewall', 'group', 'interface-group']
+
+        self.cli_set(['vrf', 'name', vrf, 'table', '1001'])
+        self.cli_set(['vrf', 'name', vrf_nested, 'table', '1002'])
+        self.cli_commit()
+
+        # VRF names are not accepted as interface
+        with self.assertRaises(ConfigSessionError):
+            self.cli_set(group_path + [group, 'interface', vrf])
+
+        self.cli_set(group_path + [group, 'interface', 'eth0'])
+        self.cli_set(group_path + [group, 'vrf', vrf])
+        self.cli_set(group_path + [group_nested, 'vrf', vrf_nested])
+        self.cli_set(group_path + [group_nested, 'include', group])
+        self.cli_set(group_path + [group_nested, 'vrf', 'smoketest-nope'])
+        self.cli_set(['firewall', 'ipv4', 'forward', 'filter', 'rule', '10', 'action', 'accept'])
+        self.cli_set(['firewall', 'ipv4', 'forward', 'filter', 'rule', '10', 'inbound-interface', 'group', group_nested])
+
+        # VRF must exist
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+        self.cli_delete(group_path + [group_nested, 'vrf', 'smoketest-nope'])
+        self.cli_commit()
+
+        nftables_search = [
+            ['iifname @I_smoketest_if1', 'accept'],
+            ['set I_smoketest_if1'],
+            [f'"{vrf_nested}"'],
+            ['"eth0"'],
+            [f'"{vrf}"'],
+        ]
+        self.verify_nftables(nftables_search, 'ip vyos_filter')
+
+        # VRF referenced by an interface-group cannot be removed
+        self.cli_delete(['vrf', 'name', vrf])
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+        self.cli_discard()
+
+        self.cli_delete(['firewall'])
+        self.cli_delete(['vrf', 'name', vrf])
+        self.cli_delete(['vrf', 'name', vrf_nested])
+        self.cli_commit()
+
     def test_ipv4_basic_rules(self):
         name = 'smoketest'
         interface = 'eth0'

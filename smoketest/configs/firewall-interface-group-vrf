@@ -1,0 +1,73 @@
+firewall {
+    group {
+        interface-group G1 {
+            interface "V1"
+        }
+        interface-group G2 {
+            interface "eth1"
+            interface "V1"
+            interface "V2"
+        }
+    }
+    ipv4 {
+        forward {
+            filter {
+                default-action "accept"
+                rule 10 {
+                    action "accept"
+                    inbound-interface {
+                        group "G1"
+                    }
+                }
+                rule 20 {
+                    action "drop"
+                    inbound-interface {
+                        group "G2"
+                    }
+                }
+                rule 30 {
+                    action "drop"
+                    destination {
+                        address "192.0.2.1"
+                    }
+                }
+            }
+        }
+    }
+}
+interfaces {
+    ethernet eth0 {
+    }
+    ethernet eth1 {
+    }
+    loopback lo {
+    }
+}
+system {
+    console {
+        device @SERIAL_DEVICE@ {
+            speed "@SERIAL_SPEED@"
+        }
+    }
+    host-name "vyos"
+    login {
+        user vyos {
+            authentication {
+                encrypted-password "$6$O5gJRlDYQpj$MtrCV9lxMnZPMbcxlU7.FI793MImNHznxGoMFgm3Q6QP3vfKJyOSRCt3Ka/GzFQyW1yZS4NS616NLHaIPPFHc0"
+                plaintext-password ""
+            }
+        }
+    }
+}
+vrf {
+    name V1 {
+        table "1001"
+    }
+    name V2 {
+        table "1002"
+    }
+}
+
+// Warning: Do not remove the following line.
+// vyos-config-version: "bgp@8:broadcast-relay@1:cluster@2:config-management@2:conntrack@6:conntrack-sync@2:container@3:dhcp-relay@2:dhcp-server@11:dhcpv6-server@6:dns-dynamic@5:dns-forwarding@4:firewall@20:flow-accounting@3:https@7:ids@2:interfaces@34:ipoe-server@4:ipsec@14:isis@3:l2tp@10:lldp@3:mdns@1:monitoring@2:nat@8:nat66@3:nhrp@1:ntp@3:openconnect@3:openvpn@6:ospf@3:pim@1:pki@1:policy@9:pppoe-server@13:pptp@6:qos@3:quagga@12:reverse-proxy@3:rip@1:rpki@2:snmp@3:ssh@3:sstp@7:system@33:vpp@6:vrf@4:vrrp@4:vyos-accel-ppp@2:wanloadbalance@4:webproxy@2"
+// Release version: 1.5.1
