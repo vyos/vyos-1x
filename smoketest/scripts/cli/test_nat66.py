@@ -117,6 +117,7 @@ class TestNAT66(VyOSUnitTestSHIM.TestCase):
     def test_source_nat66_interface_group(self):
         interface_group = 'smoketest_ifaces'
         interface_group_member = 'eth1'
+        interface_group_member_new = 'eth0'
         source_prefix = 'fc00::/64'
         translation_prefix = 'fc01::/64'
 
@@ -134,6 +135,19 @@ class TestNAT66(VyOSUnitTestSHIM.TestCase):
         ]
 
         self.verify_nftables(nftables_search, 'ip6 vyos_nat')
+
+        # a negated group must render with the != operator
+        self.cli_set(src_path + ['rule', '1', 'outbound-interface', 'group', f'!{interface_group}'])
+        self.cli_commit()
+
+        self.verify_nftables([[f'oifname != @I_{interface_group}']], 'ip6 vyos_nat')
+
+        # replacing a group member must regenerate the set elements
+        self.cli_delete(['firewall', 'group', 'interface-group', interface_group, 'interface', interface_group_member])
+        self.cli_set(['firewall', 'group', 'interface-group', interface_group, 'interface', interface_group_member_new])
+        self.cli_commit()
+
+        self.verify_nftables([[f'elements = {{ "{interface_group_member_new}" }}']], 'ip6 vyos_nat')
 
         # interface name and interface group are mutually exclusive
         self.cli_set(src_path + ['rule', '1', 'outbound-interface', 'name', interface_group_member])
@@ -224,6 +238,7 @@ class TestNAT66(VyOSUnitTestSHIM.TestCase):
     def test_destination_nat66_interface_group(self):
         interface_group = 'smoketest_ifaces'
         interface_group_member = 'eth1'
+        interface_group_member_new = 'eth0'
         destination_address = 'fc00::1'
         translation_address = 'fc01::1'
 
@@ -241,6 +256,19 @@ class TestNAT66(VyOSUnitTestSHIM.TestCase):
         ]
 
         self.verify_nftables(nftables_search, 'ip6 vyos_nat')
+
+        # a negated group must render with the != operator
+        self.cli_set(dst_path + ['rule', '1', 'inbound-interface', 'group', f'!{interface_group}'])
+        self.cli_commit()
+
+        self.verify_nftables([[f'iifname != @I_{interface_group}']], 'ip6 vyos_nat')
+
+        # replacing a group member must regenerate the set elements
+        self.cli_delete(['firewall', 'group', 'interface-group', interface_group, 'interface', interface_group_member])
+        self.cli_set(['firewall', 'group', 'interface-group', interface_group, 'interface', interface_group_member_new])
+        self.cli_commit()
+
+        self.verify_nftables([[f'elements = {{ "{interface_group_member_new}" }}']], 'ip6 vyos_nat')
 
         # interface name and interface group are mutually exclusive
         self.cli_set(dst_path + ['rule', '1', 'inbound-interface', 'name', interface_group_member])
