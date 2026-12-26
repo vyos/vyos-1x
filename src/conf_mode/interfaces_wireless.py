@@ -201,14 +201,11 @@ def verify(wifi):
             raise ConfigError('Must either use WEP or WPA security!')
 
         if 'wep' in wifi['security']:
-            wep_keys = wifi['security']['wep'].get('key', [])
-            # a single-valued multi node may be a plain string, not a list
-            if isinstance(wep_keys, str):
-                wep_keys = [wep_keys]
-            if len(wep_keys) > 4:
-                raise ConfigError('No more then 4 WEP keys configurable')
-            elif not wep_keys:
+            wep = wifi['security']['wep']
+            if 'key' not in wep:
                 raise ConfigError('Security WEP configured - missing WEP keys!')
+            if len(wep['key']) > 4:
+                raise ConfigError('No more then 4 WEP keys configurable')
 
         elif 'wpa' in wifi['security']:
             wpa = wifi['security']['wpa']
