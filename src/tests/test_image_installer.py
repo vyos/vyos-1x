@@ -129,6 +129,11 @@ class TestImageInstallerConfigCopy(unittest.TestCase):
         self.assertEqual(self.owners['.'], (0, 103))
         self.assertEqual(self.modes['.'], 0o2775)
 
+    def test_missing_vyattacfg_group_is_reported(self):
+        ids = self.id_map({}, {})
+        with self.assertRaisesRegex(RuntimeError, 'vyattacfg'):
+            self.installer.copy_config_tree(self.src, self.dst, ids, ids)
+
     def test_sockets_and_fifos_are_skipped(self):
         os.mkfifo(self.src / 'fifo')
         with socket.socket(socket.AF_UNIX) as sock:

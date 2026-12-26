@@ -473,8 +473,11 @@ def copy_config_tree(src: str, dst: str, uids: IdMap, gids: IdMap) -> None:
         src, dst, symlinks=True, copy_function=copy_regular_file, dirs_exist_ok=True
     )
     copy_ownership(src, dst, uids, gids)
+    vyattacfg = gids.new_ids.get('vyattacfg')
+    if vyattacfg is None:
+        raise RuntimeError('group vyattacfg not found in the new image')
     # copytree() gave dst the mode of src, which may have drifted
-    lchown(dst, 0, gids.new_ids['vyattacfg'])
+    lchown(dst, 0, vyattacfg)
     chmod(dst, 0o2775)
 
 
