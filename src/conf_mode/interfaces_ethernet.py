@@ -61,6 +61,7 @@ from vyos.vpp.control_vpp import VPPControl
 from vyos.vpp import status as vpp_status
 from vyos.vpp.state_check.interfaces import check_interfaces
 from vyos import ConfigError
+from vyos.vpp.config_resource_checks.capacity import ResourceCheck
 from vyos import airbag
 airbag.enable()
 
@@ -322,9 +323,17 @@ def get_config(config=None):
     # reconfigure VPP only when it actually flips. An initial dependency is
     # used because a normal ethernet -> vpp one would cycle with the existing
     # vpp -> ethernet dependency.
+    vpp_restart = False
     if vpp_config and is_node_changed(conf, base + [ifname, 'mtu']):
         if _vpp_no_multi_seg_change(conf):
             set_dependents_initial('vpp', conf)
+            vpp_restart = True
+
+    # VPP resources this change takes. With a VPP restart scheduled above,
+    # the whole candidate is checked against the startup limits instead
+    ethernet['vpp_resource_check'] = ResourceCheck.for_runtime(
+        conf, vpp_restart=vpp_restart
+    )
 
     return ethernet
 
@@ -562,6 +571,10 @@ def verify(ethernet):
         verify_bond_member(ethernet, ethtool)
     else:
         verify_ethernet(ethernet, ethtool)
+
+    # VPP resources this change takes (runtime headroom check)
+    if ethernet.get('vpp_resource_check'):
+        ethernet['vpp_resource_check'].verify()
 
 
 def verify_bond_member(ethernet: dict, ethtool: Ethtool) -> None:

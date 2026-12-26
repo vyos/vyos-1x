@@ -15,6 +15,7 @@
 # 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 from vyos import ConfigError
+from vyos.vpp.config_resource_checks.capacity import ResourceCheck
 from vyos.config import Config, config_dict_merge
 from vyos.configdict import node_changed
 from vyos.configdiff import Diff
@@ -125,6 +126,9 @@ def get_config(config=None) -> dict:
         no_tag_node_value_mangle=True,
     )
 
+    # VPP resources this change takes without restarting VPP
+    config['vpp_resource_check'] = ResourceCheck.for_runtime(conf)
+
     return config
 
 
@@ -214,6 +218,10 @@ def verify(config):
                 )
 
             seen_mappings[mapping_key] = rule
+
+    # VPP resources this change takes (runtime headroom check)
+    if config.get('vpp_resource_check'):
+        config['vpp_resource_check'].verify()
 
 
 def generate(config):

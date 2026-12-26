@@ -18,6 +18,7 @@ from vyos.config import Config
 from vyos.configdict import node_changed
 from vyos.utils.process import call
 from vyos import ConfigError
+from vyos.vpp.config_resource_checks.capacity import ResourceCheck
 from vyos import airbag
 airbag.enable()
 
@@ -43,10 +44,14 @@ def get_config(config=None):
             arp.setdefault('interface', {}).setdefault(interface, {})
             arp['interface'][interface].update({'address_old': tmp})
 
+    # VPP resources this change takes without restarting VPP
+    arp['vpp_resource_check'] = ResourceCheck.for_runtime(conf)
+
     return arp
 
 def verify(arp):
-    pass
+    if arp.get('vpp_resource_check'):
+        arp['vpp_resource_check'].verify()
 
 def generate(arp):
     pass

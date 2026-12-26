@@ -16,6 +16,7 @@
 from ipaddress import ip_address
 
 from vyos import ConfigError
+from vyos.vpp.config_resource_checks.capacity import ResourceCheck
 from vyos.config import Config
 from vyos.utils.network import is_ipv6_link_local
 from vyos.vpp.ipfix import IPFIX
@@ -73,6 +74,9 @@ def get_config(config=None) -> dict:
         get_first_key=True,
         no_tag_node_value_mangle=True,
     )
+
+    # VPP resources this change takes without restarting VPP
+    config['vpp_resource_check'] = ResourceCheck.for_runtime(conf)
 
     return config
 
@@ -132,6 +136,10 @@ def verify(config):
             raise ConfigError(
                 f'Active timeout ({active_timeout}) cannot be greater than inactive timeout ({inactive_timeout})'
             )
+
+    # VPP resources this change takes (runtime headroom check)
+    if config.get('vpp_resource_check'):
+        config['vpp_resource_check'].verify()
 
 
 def generate(config):

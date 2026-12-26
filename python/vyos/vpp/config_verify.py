@@ -26,6 +26,7 @@ from vyos.utils.dict import dict_search
 from vyos.utils.file import read_file
 from vyos.utils.file import read_json
 
+from vyos.vpp.config_resource_checks import capacity
 from vyos.vpp.config_resource_checks import memory as mem_checks
 from vyos.vpp.config_resource_checks.resource_defaults import default_resource_map
 from vyos.vpp.configdb import STORAGE_LOCATION
@@ -479,22 +480,14 @@ def verify_routes_count(settings: dict):
     Maximum routes count depending on main heap size,
     statistics segment size and workers
     """
-    counters = 2  # 2 counters for each route
-    bytes = 16  # each counter consumes 16 bytes
-    statseg_scale = 2
-    cpu_cores = int(settings['resource_allocation']['cpu_cores'])
-    statseg_size = settings['resource_allocation']['memory']['stats']['size']
-    statseg_size_in_bytes = human_memory_to_bytes(statseg_size)
-    main_heap = settings['resource_allocation']['memory']['main_heap_size']
-    main_heap_in_gb = human_memory_to_bytes(main_heap) >> 30
 
-    formula = cpu_cores * counters * bytes * statseg_scale
-    routes_count_statseg = statseg_size_in_bytes / formula
-    routes_count_statseg = round(routes_count_statseg / 1_000_000, 2)
-    routes_count_mh = main_heap_in_gb * 2
-    routes_count_min = min(routes_count_statseg, routes_count_mh)
+    routes = capacity.max_routes(settings)
+    routes_count = round(min(routes.values()) / 1_000_000, 2)
+    limited_by = 'stats segment' if routes['statseg'] < routes['heap'] else 'main heap'
+
     Warning(
-        f'NOTE: Current dataplane capacity (estimated): {routes_count_min} M IPv4 routes. '
+        f'NOTE: Current dataplane capacity (estimated): {routes_count} M IPv4 routes '
+        f'(limited by the {limited_by}). '
         'Exceeding these values will lead to a dataplane out-of-memory condition and a crash. '
         'Extensive use of features like ACLs, NAT and others may reduce the numbers above. '
         'Please read the documentation for details: https://docs.vyos.io/'

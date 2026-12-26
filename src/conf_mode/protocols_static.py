@@ -28,6 +28,7 @@ from vyos.xml_ref import default_value
 from vyos.utils.file import write_file
 from vyos.template import render
 from vyos import ConfigError
+from vyos.vpp.config_resource_checks.capacity import ResourceCheck
 from vyos import airbag
 from vyos import defaults
 airbag.enable()
@@ -41,7 +42,10 @@ def get_config(config=None):
     else:
         conf = Config()
 
-    return get_frrender_dict(conf, argv)
+    config_dict = get_frrender_dict(conf, argv)
+    # VPP resources this change takes without restarting VPP
+    config_dict['vpp_resource_check'] = ResourceCheck.for_runtime(conf)
+    return config_dict
 
 def verify(config_dict):
     if not has_frr_protocol_in_dict(config_dict, 'static'):
@@ -153,6 +157,10 @@ def verify(config_dict):
         for prefix, prefix_options in static['multicast']['route'].items():
             if not IPv4Network(prefix).is_multicast:
                 raise ConfigError(f'{prefix} is not a multicast network!')
+
+    # VPP resources this change takes (runtime headroom check)
+    if config_dict.get('vpp_resource_check'):
+        config_dict['vpp_resource_check'].verify()
 
     return None
 
