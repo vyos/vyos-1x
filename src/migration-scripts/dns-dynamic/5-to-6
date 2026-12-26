@@ -1,0 +1,147 @@
+# Copyright VyOS maintainers and contributors <maintainers@vyos.io>
+#
+# This library is free software; you can redistribute it and/or
+# modify it under the terms of the GNU Lesser General Public
+# License as published by the Free Software Foundation; either
+# version 2.1 of the License, or (at your option) any later version.
+#
+# This library is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+# Lesser General Public License for more details.
+#
+# You should have received a copy of the GNU Lesser General Public License
+# along with this library.  If not, see <http://www.gnu.org/licenses/>.
+
+# T9747:
+# - migrate "service dns dynamic name <service> key <file>"
+#        to "service dns dynamic name <service> tsig-key <key-name> algorithm|secret"
+#
+# The static TSIG key file is read and converted when it holds a single key in
+# the named.conf style produced by tsig-keygen/ddns-confgen, its key name passes the
+# "tsig-key" constraint and its secret is valid base64. Otherwise the service
+# is removed with a warning, as it would fail to commit without a TSIG key
+# (same as other unsupported Dynamic DNS configuration, see 4-to-5).
+# A stray "key" on a service not using nsupdate is dropped.
+
+import re
+from base64 import b64decode
+
+from vyos.base import Warning
+from vyos.configtree import ConfigTree
+
+base_path = ['service', 'dns', 'dynamic', 'name']
+
+# Matches a BIND/tsig-keygen "named.conf"-style TSIG key definition:
+#   key "keyname" {
+#       algorithm hmac-sha256;
+#       secret "base64secret==";
+#   };
+# 'algorithm' and 'secret' may appear in either order, algorithm may be quoted
+tsig_key_block_re = re.compile(
+    r'\bkey\s+"([^"]+)"\s*\{(.*?)\}\s*;', re.IGNORECASE | re.DOTALL
+)
+# also accepts the canonical HMAC-MD5 name 'hmac-md5.sig-alg.reg.int[.]'
+tsig_algorithm_re = re.compile(
+    r'algorithm\s+"?(?:hmac-)?([a-z0-9]+)(?:\.sig-alg\.reg\.int\.?)?"?\s*;',
+    re.IGNORECASE,
+)
+tsig_secret_re = re.compile(r'secret\s+"([^"]+)"\s*;', re.IGNORECASE)
+# BIND comments (#, //, /* */); quoted strings are matched first so a '//'
+# inside a base64 secret is kept
+comment_re = re.compile(r'("[^"]*")|/\*.*?\*/|//[^\n]*|#[^\n]*', re.DOTALL)
+
+valid_algorithms = {'md5', 'sha1', 'sha224', 'sha256', 'sha384', 'sha512'}
+# Mirrors include/constraint/alpha-numeric-hyphen-underscore-dot.xml.i used by
+# the 'tsig-key' CLI tag node
+valid_key_name_re = re.compile(r'[-_a-zA-Z0-9][-_.+a-zA-Z0-9]*')
+
+
+def parse_tsig_key_file(path):
+    """Best-effort parse of a named.conf-style TSIG key file, as produced
+    by tsig-keygen/ddns-confgen.
+
+    Returns a (key_name, algorithm, secret) tuple, or None if the file
+    cannot be read, does not match the expected format, or its key name/
+    algorithm cannot be represented by the CLI.
+    """
+    try:
+        with open(path) as f:
+            content = f.read()
+    except (OSError, UnicodeError):
+        return None
+
+    content = comment_re.sub(lambda m: m.group(1) or ' ', content)
+    blocks = tsig_key_block_re.findall(content)
+    # with several keys it is ambiguous which one nsupdate was using
+    if len(blocks) != 1:
+        return None
+    key_name, body = blocks[0]
+    algorithm = tsig_algorithm_re.search(body)
+    secret = tsig_secret_re.search(body)
+    if not (algorithm and secret):
+        return None
+    algorithm, secret = algorithm.group(1).lower(), secret.group(1)
+
+    if algorithm not in valid_algorithms:
+        return None
+    if not valid_key_name_re.fullmatch(key_name):
+        return None
+    # must pass the CLI's base64 validator, or the migrated config won't load
+    try:
+        b64decode(secret, validate=True)
+    except ValueError:  # binascii.Error, or non-ASCII input
+        return None
+
+    return key_name, algorithm, secret
+
+
+def migrate(config: ConfigTree) -> None:
+    if not config.exists(base_path):
+        # Nothing to do
+        return
+
+    for service in config.list_nodes(base_path):
+        service_path = base_path + [service]
+
+        if not config.exists(service_path + ['key']):
+            continue
+
+        key_file = config.return_value(service_path + ['key'])
+        config.delete(service_path + ['key'])
+
+        # 'key' was never rejected for other protocols - just drop a stray one
+        protocol_path = service_path + ['protocol']
+        if (
+            not config.exists(protocol_path)
+            or config.return_value(protocol_path) != 'nsupdate'
+        ):
+            continue
+
+        parsed = parse_tsig_key_file(key_file)
+
+        if parsed is not None:
+            key_name, algorithm, secret = parsed
+            tsig_key_path = service_path + ['tsig-key']
+            config.set(tsig_key_path)
+            config.set_tag(tsig_key_path)
+            config.set(tsig_key_path + [key_name])
+            config.set(tsig_key_path + [key_name, 'algorithm'], value=algorithm)
+            config.set(tsig_key_path + [key_name, 'secret'], value=secret)
+            Warning(
+                f'Dynamic DNS service "{service}": TSIG key file "{key_file}" '
+                f'was automatically converted to "tsig-key {key_name}" CLI '
+                f'configuration. Please verify the result and remove the old '
+                f'key file if it is no longer needed.'
+            )
+            continue
+
+        config.delete(service_path)
+        Warning(
+            f'Removing Dynamic DNS service "{service}" as its TSIG key file '
+            f'"{key_file}" for nsupdate authentication could not be '
+            f'automatically converted (file missing, unreadable, or in an '
+            f'unsupported format/name). Please reconfigure it using "set '
+            f'service dns dynamic name {service} tsig-key <key-name> '
+            f'algorithm|secret ...".'
+        )
