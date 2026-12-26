@@ -71,10 +71,10 @@ def _install_esp(drive: str):
     Install the boot loader onto the EFI System Partition of a new member
     drive - "format disk like" copies the partition table only
     """
-    from tempfile import TemporaryDirectory
     from vyos.system import grub
     from vyos.system.disk import esp_partitions
     from vyos.system.disk import filesystem_create
+    from vyos.system.efi import esp_mounted
 
     esps = esp_partitions({drive})
     if not esps:
@@ -82,12 +82,8 @@ def _install_esp(drive: str):
     esp = esps[0]
     if not cmdl(['lsblk', '-ndo', 'FSTYPE', esp]):
         filesystem_create(esp, 'efi')
-    with TemporaryDirectory() as efi_dir:
-        cmdl(['mount', esp, efi_dir])
-        try:
-            grub.install(drive, '/boot/', efi_dir)
-        finally:
-            cmdl(['umount', efi_dir])
+    with esp_mounted(esp) as efi_dir:
+        grub.install(drive, '/boot/', efi_dir)
 
 def delete_raid_member(raid_set_name: str, member: str, by_id: bool = False):
     """

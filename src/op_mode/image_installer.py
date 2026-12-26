@@ -17,6 +17,8 @@
 # You should have received a copy of the GNU General Public License along with
 # VyOS. If not, see <https://www.gnu.org/licenses/>.
 
+import platform
+
 from argparse import ArgumentParser
 from argparse import Namespace
 from pathlib import Path
@@ -51,6 +53,7 @@ from vyos.defaults import activation_hint
 from vyos.flavor import get_image_serial_console
 from vyos.remote import download
 from vyos.system import disk
+from vyos.system import efi
 from vyos.system import grub
 from vyos.system import image
 from vyos.system import compat
@@ -93,6 +96,8 @@ MSG_ERR_CORRUPT_CURRENT_IMAGE: str = 'Version data in the current image is malfo
 MSG_ERR_UNSUPPORTED_SIGNATURE_TYPE: str = 'Unsupported signature type, signature cannot be verified.'
 MSG_ERR_MISSING_KERNEL: str = 'The new image does not contain a Linux Kernel.'
 MSG_ERR_SECURE_BOOT_SIGNATURE: str = 'Secure Boot is enabled, but the Linux Kernel of the new image is not signed by an enrolled key. The new image would not boot.'
+MSG_ERR_SIGNED_BOOTLOADER_MISSING: str = 'Signed EFI boot loader binaries are missing: {0}. The installed system would not boot with UEFI Secure Boot.'
+MSG_WARN_NO_ESP: str = 'No EFI System Partition found. This system was installed in BIOS mode without one and cannot boot with UEFI or Secure Boot. Re-install it to get one.'
 MSG_INFO_INSTALL_WELCOME: str = 'Welcome to VyOS installation!\nThis command will install VyOS to your permanent storage.'
 MSG_INFO_INSTALL_EXIT: str = 'Exiting from VyOS installation'
 MSG_INFO_INSTALL_SUCCESS: str = 'The image installed successfully; please reboot now.'
@@ -916,6 +921,13 @@ def install_image() -> None:
     if not image.is_live_boot():
         exit(MSG_ERR_NOT_LIVE)
 
+    if efi.is_supported_arch():
+        missing = efi.missing_signed_binaries()
+        if missing:
+            exit(MSG_ERR_SIGNED_BOOTLOADER_MISSING.format(', '.join(missing)))
+    else:
+        Warning(efi.MSG_WARN_ARCH_UNSUPPORTED.format(platform.machine()))
+
     print(MSG_INFO_INSTALL_WELCOME)
     if not ask_yes_no('Would you like to continue?'):
         print(MSG_INFO_INSTALL_EXIT)
@@ -1200,6 +1212,88 @@ def migrate_bash_history(target_dir: str):
         _mkdir_and_copy_file(history_file, target_history)
 
 
+def _update_esp(esp: str, chroot: str) -> efi.EspResult:
+    """Run grub-install of the image in chroot against an outdated ESP"""
+    from vyos.utils.boot import is_uefi_system
+
+    uefi = is_uefi_system()
+    with efi.esp_mounted(esp) as esp_dir:
+        result = efi.check_esp(esp_dir, chroot)
+        # grub-install also writes the boot entry
+        if result == efi.EspResult.CURRENT and uefi and efi.boot_entry_missing():
+            result = efi.EspResult.OUTDATED
+        if result != efi.EspResult.OUTDATED:
+            return result
+
+        efi_dir = f'{chroot}/boot/efi'
+        cmdl(['mount', '--bind', esp_dir, efi_dir])
+        try:
+            grub.install(disk.partition_parent(esp), '/boot/', '/boot/efi',
+                         chroot=chroot, nvram=uefi)
+        finally:
+            cmdl(['umount', efi_dir])
+    return efi.EspResult.UPDATED
+
+
+def update_efi_bootloader(squashfs: str, root_dir: str) -> None:
+    """Install the boot loader of the image being added on all ESPs
+
+    The ESP is shared by all images. Without this, shim and GRUB stay at
+    whatever "install image" wrote, missing fixes and SBAT updates. The new
+    image's grub-install writes the same layout as "install image" does.
+    """
+    if not efi.is_supported_arch():
+        Warning(efi.MSG_WARN_ARCH_UNSUPPORTED.format(platform.machine()))
+        return
+
+    print('Updating EFI boot loader')
+    esps = disk.find_esp()
+    if not esps:
+        Warning(MSG_WARN_NO_ESP)
+        return
+
+    from os import rmdir
+    from tempfile import mkdtemp
+
+    # Outside DIR_INSTALLATION: cleanup() would rmtree() through chroot
+    # binds left behind by an interrupted or failed update.
+    rootfs = mkdtemp(prefix='vyos-rootfs-')
+    if not disk.partition_mount(squashfs, rootfs, 'squashfs'):
+        rmdir(rootfs)
+        Warning(f'Could not mount {squashfs}. EFI boot loader was not updated.')
+        return
+    try:
+        missing = efi.missing_signed_binaries(rootfs)
+        if missing:
+            Warning(f'The new image lacks {", ".join(missing)}. '
+                    'EFI boot loader was not updated.')
+            return
+
+        Path(f'{root_dir}/boot/efi').mkdir(exist_ok=True)
+        with efi.image_chroot(rootfs, f'{root_dir}/boot') as chroot:
+            for esp in esps:
+                try:
+                    result = _update_esp(esp, chroot)
+                except Exception as e:
+                    Warning(f'EFI boot loader update on {esp} failed: {e}\n'
+                            'Shim and GRUB on it may be outdated or '
+                            'inconsistent. Check before rebooting.')
+                    continue
+                print(f'{esp}: {result.value}')
+                if result == efi.EspResult.NO_LOADER:
+                    Warning(f'{esp} holds no VyOS boot loader, it was not updated.')
+    except Exception as e:
+        Warning(f'EFI boot loader update failed: {e}\n'
+                'Shim and GRUB on the EFI system partition may be outdated '
+                'or inconsistent. Check before rebooting.')
+    finally:
+        disk.partition_umount(path=rootfs)
+        try:
+            rmdir(rootfs)
+        except OSError as e:
+            Warning(f'Could not remove {rootfs}: {e}')
+
+
 @compat.grub_cfg_update
 def add_image(image_path: str, vrf: str = None, username: str = '',
               password: str = '', no_prompt: bool = False, force: bool = False) -> None:
@@ -1358,6 +1452,9 @@ def add_image(image_path: str, vrf: str = None, username: str = '',
                 copy(file, f'{root_dir}/boot/{image_name}/')
         copy(f'{DIR_ISO_MOUNT}/live/filesystem.squashfs',
              f'{root_dir}/boot/{image_name}/{image_name}.squashfs')
+
+        update_efi_bootloader(f'{root_dir}/boot/{image_name}/{image_name}.squashfs',
+                              root_dir)
 
         # unmount an ISO and cleanup
         cleanup([str(iso_path)])
