@@ -1,12 +1,6 @@
 set interfaces ethernet eth0 address 'dhcp'
 set interfaces ethernet eth1 address 'dhcp'
 set interfaces loopback lo
-set service dns dynamic name rfc2136-PDNS-eth0 address interface 'eth0'
-set service dns dynamic name rfc2136-PDNS-eth0 host-name 'sub.example.com'
-set service dns dynamic name rfc2136-PDNS-eth0 key '/config/auth/../config.boot'
-set service dns dynamic name rfc2136-PDNS-eth0 protocol 'nsupdate'
-set service dns dynamic name rfc2136-PDNS-eth0 server '192.168.101.15'
-set service dns dynamic name rfc2136-PDNS-eth0 zone 'example.com'
 set service dns dynamic name service-dyndns-eth1 address interface 'eth1'
 set service dns dynamic name service-dyndns-eth1 host-name 'my-dyndns-hostname'
 set service dns dynamic name service-dyndns-eth1 password 'my-password'
