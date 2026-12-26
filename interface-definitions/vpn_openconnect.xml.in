@@ -258,6 +258,12 @@
           <leafNode name="listen-address">
             <defaultValue>0.0.0.0</defaultValue>
           </leafNode>
+          <leafNode name="listen-host-is-dyndns">
+            <properties>
+              <help>Ask clients to resolve the server hostname again on reconnect</help>
+              <valueless/>
+            </properties>
+          </leafNode>
           <node name="listen-ports">
             <properties>
               <help>Specify custom ports to use for client connections</help>
