@@ -21,6 +21,7 @@ from argparse import ArgumentParser
 from argparse import Namespace
 from pathlib import Path
 from shutil import copy
+from shutil import copy2
 from shutil import chown
 from shutil import rmtree
 from shutil import copytree
@@ -32,11 +33,13 @@ from os import readlink
 from os import getpid
 from os import getppid
 from os import sync
+from os import chmod
+from os import lchown
+from os import lstat
 from json import dumps
 from typing import Union
 from urllib.parse import urlparse
 from passlib.hosts import linux_context
-from errno import ENOSPC
 
 from psutil import disk_partitions
 
@@ -352,12 +355,12 @@ def search_previous_installation(disks: list[str]) -> None:
     disk.partition_mount(image_drive, mnt_tmp)
 
     if not encrypted:
-        if legacy_bind_mount:
-            copytree(f'{mnt_tmp}/boot/{image_name}/rw/config', mnt_config)
-        else:
-            copytree(
-                f'{mnt_tmp}/boot/{image_name}/rw/opt/vyatta/etc/config', mnt_config
-            )
+        old_rw = f'{mnt_tmp}/boot/{image_name}/rw'
+        old_config = '/config' if legacy_bind_mount else DIR_CONFIG
+        # the live system runs the image being installed
+        copy_config_tree(
+            f'{old_rw}{old_config}', mnt_config, *get_id_maps(f'{old_rw}/etc', '/etc')
+        )
     else:
         copy(f'{mnt_tmp}/luks/{image_name}', mnt_encrypted_config)
 
@@ -368,20 +371,130 @@ def search_previous_installation(disks: list[str]) -> None:
 
     disk.partition_umount(image_drive)
 
-def copy_preserve_owner(src: str, dst: str, *, follow_symlinks=True):
-    if not Path(src).is_file():
-        return
-    if Path(dst).is_dir():
-        dst = Path(dst).joinpath(Path(src).name)
-    st = Path(src).stat()
-    copy(src, dst, follow_symlinks=follow_symlinks)
-    chown(dst, user=st.st_uid)
+
+def copy_regular_file(src: str, dst: str) -> None:
+    """Skip sockets and FIFOs, on which copytree() would fail"""
+    if Path(src).is_file():
+        copy2(src, dst)
+    else:
+        Warning(f'{src} is not a regular file, not copied')
+
+
+def read_ids(path: str) -> dict[str, int]:
+    """Return {name: id} from a passwd or group file, empty if there is none"""
+    ids = {}
+    if Path(path).is_file():
+        for line in Path(path).read_text(errors='replace').splitlines():
+            fields = line.split(':')
+            if len(fields) > 2 and fields[2].isascii() and fields[2].isdigit():
+                ids.setdefault(fields[0], int(fields[2]))
+    return ids
+
+
+class IdMap:
+    """Translate uids or gids of one image into those of another
+
+    System accounts get their ids at build time, so the same name can have
+    another number in another image. Ids from MIN_USER_UID up are kept.
+    """
+
+    def __init__(self, kind: str, old_file: str, new_file: str):
+        from vyos.utils.auth import MIN_USER_UID
+
+        self.kind = kind
+        self.new_ids = read_ids(new_file)
+        self.ids = {}
+        old_ids = read_ids(old_file)
+        old_names = {}
+        for name, i in old_ids.items():
+            old_names.setdefault(i, name)
+        taken = {i: name for name, i in self.new_ids.items() if i > 0}
+        for name, old_id in old_ids.items():
+            if 0 < old_id < MIN_USER_UID:
+                if name in self.new_ids:
+                    self.ids[old_id] = self.new_ids[name]
+                elif old_id in taken:
+                    # the account is gone, do not give its files to another one
+                    self.ids.setdefault(old_id, 0)
+        # ids now used by an account they did not belong to
+        self.collisions = {
+            i: name
+            for i, name in taken.items()
+            if self.ids.get(i) == 0
+            or (i not in self.ids and old_names.get(i) != name)
+        }
+
+    def __call__(self, old_id: int) -> int:
+        new_id = self.ids.get(old_id, old_id)
+        if old_id in self.collisions:
+            name = self.collisions.pop(old_id)  # warn once per id
+            Warning(
+                f'{self.kind} {old_id} in the configuration directory is {name} '
+                f'in the new image, files are given to {self.kind} {new_id}'
+            )
+        return new_id
+
+
+def get_id_maps(old_etc: str, new_etc: str) -> tuple[IdMap, IdMap]:
+    return (
+        IdMap('uid', f'{old_etc}/passwd', f'{new_etc}/passwd'),
+        IdMap('gid', f'{old_etc}/group', f'{new_etc}/group'),
+    )
+
+
+def copy_ownership(src: str, dst: str, uids: IdMap, gids: IdMap) -> None:
+    """Give the entries below dst the owner, group and mode they have in src"""
+    from os import walk
+    from stat import S_IFMT
+    from stat import S_IMODE
+    from stat import S_ISDIR
+    from stat import S_ISLNK
+
+    for root, dirs, files in walk(src):
+        descend = []
+        for name in dirs + files:
+            src_path = Path(root, name)
+            dst_path = Path(dst, src_path.relative_to(src))
+            try:
+                src_st = lstat(src_path)
+                dst_st = lstat(dst_path)
+            except FileNotFoundError:
+                continue
+            # a symlink in dst must not lead out of it
+            if S_IFMT(src_st.st_mode) != S_IFMT(dst_st.st_mode):
+                continue
+            if S_ISDIR(src_st.st_mode):
+                descend.append(name)
+            lchown(dst_path, uids(src_st.st_uid), gids(src_st.st_gid))
+            # lchown() clears setuid and setgid
+            if not S_ISLNK(src_st.st_mode):
+                chmod(dst_path, S_IMODE(src_st.st_mode))
+        dirs[:] = descend
+
+
+def copy_config_tree(src: str, dst: str, uids: IdMap, gids: IdMap) -> None:
+    """Copy a configuration directory, with owners translated for a new image"""
+    copytree(
+        src, dst, symlinks=True, copy_function=copy_regular_file, dirs_exist_ok=True
+    )
+    copy_ownership(src, dst, uids, gids)
+    vyattacfg = gids.new_ids.get('vyattacfg')
+    if vyattacfg is None:
+        raise RuntimeError('group vyattacfg not found in the new image')
+    # copytree() gave dst the mode of src, which may have drifted
+    lchown(dst, 0, vyattacfg)
+    chmod(dst, 0o2775)
 
 
 def copy_previous_installation_data(target_dir: str) -> None:
     if Path('/mnt/config').exists():
-        copytree('/mnt/config', f'{target_dir}{DIR_CONFIG}',
-                 dirs_exist_ok=True)
+        # a symlink cannot replace the file written by the installer
+        if Path('/mnt/config/config.boot').is_symlink():
+            Path(f'{target_dir}{DIR_CONFIG}/config.boot').unlink(missing_ok=True)
+        # owners were already translated when /mnt/config was saved
+        copy_config_tree(
+            '/mnt/config', f'{target_dir}{DIR_CONFIG}', *get_id_maps('/etc', '/etc')
+        )
     if Path('/mnt/ssh').exists():
         copytree('/mnt/ssh', f'{target_dir}/etc/ssh',
                  dirs_exist_ok=True)
@@ -1017,7 +1130,6 @@ def install_image() -> None:
              f'{DIR_DST_ROOT}/boot/{image_name}/{image_name}.squashfs')
 
         # copy saved config data and SSH keys
-        # owner restored on copy of config data by chmod_2775, above
         copy_previous_installation_data(f'{DIR_DST_ROOT}/boot/{image_name}/rw')
 
         # copy saved encrypted config volume
@@ -1231,6 +1343,8 @@ def add_image(image_path: str, vrf: str = None, username: str = '',
 
     # fetch an image
     iso_path: Path = image_fetch(image_path, vrf, no_prompt)
+    # what to remove if adding the image fails
+    remove_items: list[str] = []
     try:
         # mount an ISO
         Path(DIR_ISO_MOUNT).mkdir(mode=0o755, parents=True)
@@ -1258,6 +1372,7 @@ def add_image(image_path: str, vrf: str = None, username: str = '',
 
         cfg_ver: str = image.get_image_tools_version(DIR_ROOTFS_SRC)
         version_name: str = image.get_image_version(DIR_ROOTFS_SRC)
+        id_maps = get_id_maps('/etc', f'{DIR_ROOTFS_SRC}/etc')
 
         disk.partition_umount(f'{DIR_ISO_MOUNT}/live/filesystem.squashfs')
 
@@ -1288,6 +1403,9 @@ def add_image(image_path: str, vrf: str = None, username: str = '',
         # a config dir. It is the deepest one, so the command will
         # create all the rest in a single step
         target_config_dir: str = f'{root_dir}/boot/{image_name}/rw{DIR_CONFIG}/'
+        # fails if the image directory exists: it is not ours to remove
+        Path(f'{root_dir}/boot/{image_name}').mkdir(parents=True)
+        remove_items.append(f'{root_dir}/boot/{image_name}')
         # copy config
         if no_prompt or migrate_config():
             if Path('/dev/mapper/vyos_config').exists():
@@ -1311,12 +1429,7 @@ def add_image(image_path: str, vrf: str = None, username: str = '',
                 Path('/opt/vyatta/etc/config/first_boot').unlink()
             else:
                 print('Copying configuration directory')
-                # copytree preserves perms but not ownership:
-                Path(target_config_dir).mkdir(parents=True)
-                chown(target_config_dir, group='vyattacfg')
-                chmod_2775(target_config_dir)
-                copytree(f'{DIR_CONFIG}/', target_config_dir, symlinks=True,
-                        copy_function=copy_preserve_owner, dirs_exist_ok=True)
+                copy_config_tree(f'{DIR_CONFIG}/', target_config_dir, *id_maps)
 
                 # Record information from which image we upgraded to the new one.
                 # This can be used for a future automatic rollback into the old image.
@@ -1362,6 +1475,8 @@ def add_image(image_path: str, vrf: str = None, username: str = '',
         # unmount an ISO and cleanup
         cleanup([str(iso_path)])
 
+        # once in the GRUB menu, the image must keep its files
+        remove_items.clear()
         # add information about version
         grub.version_add(image_name, root_dir)
         if set_as_default:
@@ -1374,19 +1489,12 @@ def add_image(image_path: str, vrf: str = None, username: str = '',
                                                     root_dir=root_dir,
                                                     version=image_name)
 
-    except OSError as e:
-        # if no space error, remove image dir and cleanup
-        if e.errno == ENOSPC:
-            cleanup(mounts=[str(iso_path)],
-                    remove_items=[f'{root_dir}/boot/{image_name}'])
-        else:
-            # unmount an ISO and cleanup
-            cleanup([str(iso_path)])
-        exit(f'Error: {e}')
-
+    except KeyboardInterrupt:
+        cleanup(mounts=[str(iso_path)], remove_items=remove_items)
+        raise
     except Exception as err:
         # unmount an ISO and cleanup
-        cleanup([str(iso_path)])
+        cleanup(mounts=[str(iso_path)], remove_items=remove_items)
         exit(f'Error: {err}')
 
 
