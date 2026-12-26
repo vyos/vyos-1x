@@ -214,6 +214,35 @@ class TunnelInterfaceTest(BasicInterfaceTest.TestCase):
         conf = get_interface_config(interface)
         self.assertEqual(new_remote,    conf['linkinfo']['info_data']['remote'])
 
+    def test_ipv6_parameters_change(self):
+        # A change of "parameters ipv6" must reach an existing tunnel
+        interface = 'tun1050'
+        for encapsulation in ['ipip6', 'ip6ip6', 'ip6gre']:
+            self.cli_set(self._base_path + [interface, 'encapsulation', encapsulation])
+            self.cli_set(self._base_path + [interface, 'source-address', self.local_v6])
+            self.cli_set(self._base_path + [interface, 'remote', remote_ip6])
+            self.cli_commit()
+
+            ipv6_path = self._base_path + [interface, 'parameters', 'ipv6']
+            self.cli_set(ipv6_path + ['hoplimit', '32'])
+            self.cli_set(ipv6_path + ['encaplimit', 'none'])
+            self.cli_commit()
+
+            info_data = get_interface_config(interface)['linkinfo']['info_data']
+            self.assertEqual(32, info_data['ttl'])
+            self.assertTrue(info_data.get('ip6_tnl_f_ign_encap_limit'))
+
+            # back to the default values
+            self.cli_delete(ipv6_path)
+            self.cli_commit()
+
+            info_data = get_interface_config(interface)['linkinfo']['info_data']
+            self.assertEqual(64, info_data['ttl'])
+            self.assertEqual(4, info_data['encap_limit'])
+
+            self.cli_delete(self._base_path + [interface])
+            self.cli_commit()
+
     def test_erspan_v1(self):
         interface = f'tun1070'
         encapsulation = 'erspan'
