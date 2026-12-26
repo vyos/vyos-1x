@@ -16,6 +16,8 @@
 import functools
 import json
 import os
+import stat
+import tempfile
 
 from vyos.defaults import directories
 from vyos.utils.dict import dict_search_args
@@ -185,6 +187,48 @@ def render(
         chmod(file.fileno(), permission)
         chown(file.fileno(), user, group)
         file.write(rendered)
+
+
+def render_atomic(
+    destination,
+    template,
+    content,
+    formatter=None,
+    permission=None,
+    user=None,
+    group=None,
+    location=None,
+):
+    """Render a file and replace its destination atomically."""
+    folder = os.path.dirname(destination)
+    makedir(folder, user, group)
+    rendered = render_to_string(template, content, formatter, location).rstrip() + "\n"
+    try:
+        mode = stat.S_IMODE(os.stat(destination).st_mode)
+    except FileNotFoundError:
+        mode = 0o644
+    if permission is not None:
+        mode = permission
+
+    fd, temporary = tempfile.mkstemp(dir=folder)
+    try:
+        with os.fdopen(fd, "w") as output:
+            output.write(rendered)
+            output.flush()
+            os.fchmod(output.fileno(), mode)
+            chown(output.fileno(), user, group)
+            os.fsync(output.fileno())
+        os.replace(temporary, destination)
+        directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
 
 
 ##################################

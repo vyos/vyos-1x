@@ -1,0 +1,23 @@
+[Unit]
+Description=Refresh and verify PowerDNS Recursor response policy zones
+After=vyos-router.service pdns-recursor.service
+ConditionPathExists=/run/vyos/dns-filtering/desired.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/vyos/services/vyos-dns-filtering
+TimeoutStartSec=6min
+TimeoutStopSec=5s
+MemoryMax=256M
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/config /run/vyos/dns-filtering
