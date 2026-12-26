@@ -84,6 +84,17 @@ dco_default_mtu = 1420
 # the one OpenVPN uses on its own
 default_mtu = int(default_value(base_path + ['vtun0', 'mtu']))
 
+
+def wait_for_socket(port, expected):
+    """OpenVPN opens its socket asynchronously, e.g. after a reload pause."""
+    for _ in range(20):
+        sockets = cmdl(['ss', '-ulnH', f'sport = :{port}'])
+        if expected in sockets:
+            break
+        sleep(0.5)
+    return sockets
+
+
 def get_vrf(interface):
     for upper in glob(f'/sys/class/net/{interface}/upper*'):
         # an upper interface could be named: upper_bond0.1000.1100, thus
@@ -1681,6 +1692,104 @@ class TestInterfacesOpenVPN(VyOSUnitTestSHIM.TestCase):
         new_pid = process_named_running('openvpn')
         self.assertNotEqual(cur_pid, new_pid)
         cur_pid = new_pid
+
+    def test_openvpn_site2site_bind_vrf(self):
+        interface = 'vtun40'
+        port = '3040'
+        path = base_path + [interface]
+
+        self.cli_set(path + ['mode', 'site-to-site'])
+        self.cli_set(path + ['local-address', '192.0.40.1'])
+        self.cli_set(path + ['remote-address', '172.16.40.1'])
+        self.cli_set(path + ['remote-host', '198.51.100.40'])
+        self.cli_set(path + ['local-port', port])
+        self.cli_set(path + ['remote-port', port])
+        self.cli_set(path + ['shared-secret-key', 'ovpn_test'])
+        self.cli_set(path + ['encryption', 'cipher', 'aes256'])
+
+        self.cli_set(path + ['bind-vrf', 'missing'])
+        with self.assertRaisesRegex(ConfigSessionError, 'VRF "missing" does not exist'):
+            self.cli_commit()
+
+        self.cli_set(path + ['bind-vrf', vrf_name])
+        self.cli_set(path + ['openvpn-option', '--bind-dev eth0'])
+        with self.assertRaisesRegex(ConfigSessionError, 'openvpn-option bind-dev'):
+            self.cli_commit()
+
+        self.cli_delete(path + ['openvpn-option'])
+        self.cli_commit()
+
+        config = read_file(f'/run/openvpn/{interface}.conf')
+        self.assertIn(f'bind-dev {vrf_name}', config)
+
+        # only the transport socket is in the VRF, not the tunnel interface
+        socket = f'%{vrf_name}:{port}'
+        self.assertIn(socket, wait_for_socket(port, socket))
+        self.assertIsNone(get_vrf(interface))
+
+        # both can be in the same VRF
+        self.cli_set(path + ['vrf', vrf_name])
+        self.cli_commit()
+        self.assertEqual(get_vrf(interface), vrf_name)
+        self.assertIn(socket, wait_for_socket(port, socket))
+        self.cli_delete(path + ['vrf'])
+
+        # changing bind-vrf restarts OpenVPN
+        pid = self.main_pid(interface)
+        self.cli_delete(path + ['bind-vrf'])
+        self.cli_commit()
+        self.assertRestarted(interface, pid)
+        self.assertServiceRunning(interface)
+        self.cli_set(path + ['bind-vrf', vrf_name])
+        self.cli_commit()
+
+        self.cli_delete(['vrf', 'name', vrf_name])
+        with self.assertRaisesRegex(ConfigSessionError, f'bind-vrf of {interface}'):
+            self.cli_commit()
+        self.cli_discard()
+
+        # local-host is an address in the VRF
+        local_host = '198.51.100.140'
+        dummy = ['interfaces', 'dummy', 'dum40']
+        self.cli_set(dummy + ['address', f'{local_host}/32'])
+        self.cli_set(dummy + ['vrf', vrf_name])
+        self.addCleanup(self.cli_commit)
+        self.addCleanup(self.cli_delete, dummy)
+        self.cli_set(path + ['local-host', local_host])
+        tmp = read_file('/proc/sys/net/ipv4/ip_nonlocal_bind')
+        self.addCleanup(
+            cmdl, ['sudo', 'sysctl', '-w', f'net.ipv4.ip_nonlocal_bind={tmp}']
+        )
+        cmdl(['sudo', 'sysctl', '-w', 'net.ipv4.ip_nonlocal_bind=0'])
+        self.cli_commit()
+
+        self.assertEqual(read_file('/proc/sys/net/ipv4/ip_nonlocal_bind'), '0')
+        socket = f'{local_host}%{vrf_name}:{port}'
+        self.assertIn(socket, wait_for_socket(port, socket))
+
+    def test_openvpn_site2site_bind_vrf_dco(self):
+        interface = 'vtun41'
+        path = base_path + [interface]
+
+        self.cli_set(path + ['mode', 'site-to-site'])
+        self.cli_set(path + ['local-address', '192.0.41.1'])
+        self.cli_set(path + ['remote-address', '172.16.41.1'])
+        self.cli_set(path + ['remote-host', '198.51.100.41'])
+        self.cli_set(path + ['tls', 'ca-certificate', 'ovpn_test'])
+        self.cli_set(path + ['tls', 'certificate', 'ovpn_test'])
+        self.cli_set(path + ['tls', 'role', 'active'])
+        self.cli_set(path + ['encryption', 'data-ciphers-fallback', 'aes256gcm'])
+        self.cli_set(path + ['offload', 'dco'])
+        self.cli_set(path + ['bind-vrf', vrf_name])
+
+        with self.assertRaisesRegex(
+            ConfigSessionError, r'DCO over UDP\s+is\s+incompatible'
+        ):
+            self.cli_commit()
+
+        self.cli_set(path + ['protocol', 'tcp-passive'])
+        self.cli_set(path + ['tls', 'role', 'passive'])
+        self.cli_commit()
 
     def test_openvpn_site2site_interfaces_tun(self):
         # Create two OpenVPN site-to-site interfaces
