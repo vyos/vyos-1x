@@ -1285,6 +1285,166 @@ class TestServiceDHCPServer(VyOSUnitTestSHIM.TestCase):
         # Check for running process
         self.verify_service_running()
 
+    def test_dhcp_allocators(self):
+        lease_time = '14400'
+        
+        for network in ['0', '1', '2']:
+            shared_net_name = f'VyOS-SMOKETEST-{network}'
+            subnet = f'192.0.{network}.0/24'
+            router = inc_ip(subnet, 1)
+            dns_1 = inc_ip(subnet, 2)
+
+            range_0_start = inc_ip(subnet, 10)
+            range_0_stop = inc_ip(subnet, 20)
+
+            pool = base_path + [
+                'shared-network-name',
+                shared_net_name,
+                'subnet',
+                subnet,
+            ]
+            self.cli_set(pool + ['subnet-id', str(int(network) + 1)])
+            # we use the first subnet IP address as default gateway
+            self.cli_set(pool + ['option', 'default-router', router])
+            self.cli_set(pool + ['option', 'name-server', dns_1])
+            self.cli_set(pool + ['option', 'domain-name', domain_name])
+            self.cli_set(pool + ['lease', lease_time])
+
+            self.cli_set(pool + ['range', '0', 'start', range_0_start])
+            self.cli_set(pool + ['range', '0', 'stop', range_0_stop])
+
+        # Set the allocator at the shared network level for the first shared network
+        self.cli_set(base_path + ['shared-network-name', 'VyOS-SMOKETEST-0', 'allocator', 'flq'])
+
+        # Set the allocator at the shared network and subnet levels for the second shared network
+        self.cli_set(base_path + ['shared-network-name', 'VyOS-SMOKETEST-1', 'allocator', 'iterative'])
+        self.cli_set(base_path + ['shared-network-name', 'VyOS-SMOKETEST-1', 'subnet', '192.0.1.0/24', 'allocator', 'random'])
+
+        # Create a second subnet in the second shared network
+        range_2_start = inc_ip('192.0.3.0/24', 10)
+        range_2_stop = inc_ip('192.0.3.0/24', 20)
+        self.cli_set(
+            base_path
+            + [
+                'shared-network-name',
+                'VyOS-SMOKETEST-1',
+                'subnet',
+                '192.0.3.0/24',
+                'subnet-id',
+                '4'
+            ]
+        )
+
+        self.cli_set(
+            base_path
+            + [
+                'shared-network-name',
+                'VyOS-SMOKETEST-1',
+                'subnet',
+                '192.0.3.0/24',
+                'range',
+                '2',
+                'start',
+                range_2_start
+            ]
+        )
+        
+        self.cli_set(
+            base_path
+            + [
+                'shared-network-name',
+                'VyOS-SMOKETEST-1',
+                'subnet',
+                '192.0.3.0/24',
+                'range',
+                '2',
+                'stop',
+                range_2_stop
+            ]
+        )
+
+        self.cli_set(
+            base_path
+            + [
+                'shared-network-name',
+                'VyOS-SMOKETEST-1',
+                'subnet',
+                '192.0.3.0/24',
+                'allocator',
+                'flq',
+            ]
+        )
+
+        # commit changes
+        self.cli_commit()
+
+        # reload config file
+        config = read_file(KEA4_CONF)
+        obj = loads(config)
+
+        # Ensure the global default allocator is iterative if unconfigured
+        self.verify_config_value(
+            obj, ['Dhcp4'], 'allocator', 'iterative'
+        )
+
+        # Change the global default allocator and verify the config file changed
+        self.cli_set(base_path + ['allocator', 'random'])
+
+        # commit changes
+        self.cli_commit()
+
+        # load config file
+        config = read_file(KEA4_CONF)
+        obj = loads(config)
+
+        # The global default allocator should now be random
+        self.verify_config_value(
+            obj, ['Dhcp4'], 'allocator', 'random'
+        )
+
+        # the first shared network should have the FLQ allocator
+        self.verify_config_value(
+            obj, ['Dhcp4', 'shared-networks', 0],
+            'allocator',
+            'flq',
+        )
+        
+        # the second shared network should have the iterative allocator
+        self.verify_config_value(
+            obj, ['Dhcp4', 'shared-networks', 1],
+            'allocator',
+            'iterative',
+        )
+
+        # the first subnet within the second shared network should have the random allocator
+        self.verify_config_value(
+            obj, ['Dhcp4', 'shared-networks', 1, 'subnet4', 0],
+            'allocator',
+            'random',
+        )
+
+        # the second subnet within the second shared network should have the FLQ allocator
+        self.verify_config_value(
+            obj, ['Dhcp4', 'shared-networks', 1, 'subnet4', 1],
+            'allocator',
+            'flq',
+        )
+
+        # the third shared network should not override the allocator
+        self.assertNotIn(
+            'allocator',
+            obj['Dhcp4']['shared-networks'][2]
+        )
+
+        # The subnet within the third shared network should not override the allocator either
+        self.assertNotIn(
+            'allocator',
+            obj['Dhcp4']['shared-networks'][2]['subnet4'][0]
+        )
+
+        # Check for running process
+        self.verify_service_running()
+
     def test_dhcp_high_availability(self):
         shared_net_name = 'FAILOVER'
         failover_name = 'VyOS-Failover'

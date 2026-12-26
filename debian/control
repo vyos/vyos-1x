@@ -225,7 +225,7 @@ Depends:
 # For "service dhcp-relay"
   isc-dhcp-relay,
 # For "service dhcp-server"
-  isc-kea-dhcp4,
+  isc-kea-dhcp4 (>= 3.0.3),
   isc-kea-dhcp6,
   isc-kea-dhcp-ddns,
   isc-kea-hooks,
