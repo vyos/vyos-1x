@@ -36,11 +36,6 @@ from os import sync
 from os import chmod
 from os import lchown
 from os import lstat
-from os import walk
-from stat import S_IFMT
-from stat import S_IMODE
-from stat import S_ISDIR
-from stat import S_ISLNK
 from json import dumps
 from typing import Union
 from urllib.parse import urlparse
@@ -67,7 +62,6 @@ from vyos.system import SYSTEM_CFG_VER
 from vyos.system import grub_util
 from vyos.template import render
 from vyos.utils.auth import DEFAULT_PASSWORD
-from vyos.utils.auth import MIN_USER_UID
 from vyos.utils.auth import EPasswdStrength
 from vyos.utils.auth import evaluate_strength
 from vyos.utils.auth import get_local_users
@@ -382,6 +376,8 @@ def copy_regular_file(src: str, dst: str) -> None:
     """Skip sockets and FIFOs, on which copytree() would fail"""
     if Path(src).is_file():
         copy2(src, dst)
+    else:
+        Warning(f'{src} is not a regular file, not copied')
 
 
 def read_ids(path: str) -> dict[str, int]:
@@ -403,6 +399,8 @@ class IdMap:
     """
 
     def __init__(self, kind: str, old_file: str, new_file: str):
+        from vyos.utils.auth import MIN_USER_UID
+
         self.kind = kind
         self.new_ids = read_ids(new_file)
         self.ids = {}
@@ -446,6 +444,12 @@ def get_id_maps(old_etc: str, new_etc: str) -> tuple[IdMap, IdMap]:
 
 def copy_ownership(src: str, dst: str, uids: IdMap, gids: IdMap) -> None:
     """Give the entries below dst the owner, group and mode they have in src"""
+    from os import walk
+    from stat import S_IFMT
+    from stat import S_IMODE
+    from stat import S_ISDIR
+    from stat import S_ISLNK
+
     for root, dirs, files in walk(src):
         descend = []
         for name in dirs + files:

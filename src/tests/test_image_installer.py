@@ -147,6 +147,7 @@ class TestImageInstallerConfigCopy(unittest.TestCase):
         (self.src / 'file').touch()
         self.copy()
         self.assertEqual(os.listdir(self.dst), ['file'])
+        self.assertEqual(len(self.warnings), 2)
 
     def test_symlink_in_target_is_not_followed(self):
         (self.src / 'dir').mkdir()
