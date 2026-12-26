@@ -562,7 +562,7 @@ class WirelessInterfaceTest(BasicInterfaceTest.TestCase):
         wep_keys = [
             '0123456789',
             'abcdefabcdefabcdefabcdefab',
-            '1111111111',
+            '0123456789abcdef0123456789abcdef',
             '2222222222',
             '3333333333',
         ]
@@ -584,6 +584,10 @@ class WirelessInterfaceTest(BasicInterfaceTest.TestCase):
         hostapd_conf = read_file(f'/run/hostapd/{interface}.conf')
         for index, key in enumerate(wep_keys[:4]):
             self.assertIn(f'wep_key{index}={key}', hostapd_conf)
+        self.assertNotIn('wep_key4', hostapd_conf)
+
+        # Check for running process
+        self.assertTrue(process_named_running('hostapd'))
 
     def test_wireless_access_point_bridge(self):
         interface = self._interfaces[1] # wlan1
