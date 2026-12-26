@@ -15,6 +15,7 @@
       <path>vrf name</path>
     </completionHelp>
     #include <include/constraint/vrf.xml.i>
+    <dependency kind="vrf" alert="error"/>
   </properties>
 </leafNode>
 <!-- include end -->
