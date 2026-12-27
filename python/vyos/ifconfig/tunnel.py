@@ -159,6 +159,15 @@ class TunnelIf(Interface):
             elif tmp != None:
                 cmd += [iproute2_key, str(tmp)]
 
+        # iproute2 keeps every option it is not handed, reset an unset option
+        # that has no default value
+        for vyos_key, iproute2_args in [
+            ('parameters.ip.no_pmtu_discovery', ['pmtudisc']),
+            ('parameters.ipv6.flowlabel', ['flowlabel', '0']),
+        ]:
+            if vyos_key in mapping and dict_search(vyos_key, self.config) is None:
+                cmd += iproute2_args
+
         self._cmdl(cmd)
 
     def get_mac(self):
