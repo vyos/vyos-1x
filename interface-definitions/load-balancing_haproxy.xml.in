@@ -34,6 +34,7 @@
                   <multi/>
                 </properties>
               </leafNode>
+              #include <include/haproxy/alpn.xml.i>
               #include <include/generic-description.xml.i>
               #include <include/haproxy/listen-address.xml.i>
               #include <include/haproxy/logging.xml.i>
@@ -131,6 +132,7 @@
                 </properties>
                 <defaultValue>round-robin</defaultValue>
               </leafNode>
+              #include <include/haproxy/alpn.xml.i>
               #include <include/generic-description.xml.i>
               #include <include/haproxy/logging.xml.i>
               #include <include/haproxy/mode.xml.i>

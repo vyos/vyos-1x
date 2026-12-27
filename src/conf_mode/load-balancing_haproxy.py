@@ -352,6 +352,19 @@ def verify(lb):
             if 'http_response_headers' in config and config['mode'] != 'http':
                 raise ConfigError(f'{group} {config_name} must be set to http mode to use http-response headers!')
 
+    for group in ['service', 'backend']:
+        for config_name, config in lb[group].items():
+            if 'http2' in config.get('alpn', []) and config['mode'] != 'http':
+                raise ConfigError(f'{group} {config_name} must be set to http mode to use alpn http2!')
+
+    # Without TLS there is no ALPN to negotiate the protocol with the server
+    for config_name, config in lb['backend'].items():
+        if {'http1.1', 'http2'} <= set(config.get('alpn', [])):
+            ssl = config.get('ssl', {})
+            if 'checks_only' in ssl or not {'no_verify', 'ca_certificate'} & set(ssl):
+                raise ConfigError(f'backend {config_name} requires ssl to use both alpn '
+                                  'http1.1 and http2, select only one protocol!')
+
     # Check if http-server-close is configured in any backend where mode != http
     for config_name, config in lb['backend'].items():
         if 'http_server_close' in config and config['mode'] != 'http':
