@@ -1,0 +1,91 @@
+interfaces {
+    ethernet eth0 {
+        address 192.168.0.1/24
+        duplex "auto"
+        speed "auto"
+    }
+    ethernet eth1 {
+        address 192.0.2.10/24
+        duplex "auto"
+        speed "auto"
+    }
+    ethernet eth2 {
+        address 198.51.100.10/24
+        duplex "auto"
+        speed "auto"
+    }
+    loopback lo {
+    }
+}
+load-balancing {
+    wan {
+        interface-health eth1 {
+            failure-count "1"
+            nexthop "192.0.2.1"
+            success-count "1"
+            test 10 {
+                target "192.0.2.1"
+                type "ping"
+            }
+        }
+        rule 10 {
+            inbound-interface "eth0"
+            interface eth1 {
+                weight "2"
+            }
+            interface eth2 {
+            }
+            protocol "all"
+        }
+        rule 20 {
+            inbound-interface "eth0"
+            interface eth2 {
+            }
+            protocol "tcp"
+        }
+        rule 30 {
+            destination {
+                address "203.0.113.0/24"
+            }
+            exclude
+            inbound-interface "eth0"
+            interface eth2 {
+            }
+            protocol "all"
+        }
+        sticky-connections {
+            inbound
+        }
+    }
+}
+system {
+    config-management {
+        commit-revisions "100"
+    }
+    console {
+        device @SERIAL_DEVICE@ {
+            speed @SERIAL_SPEED@
+        }
+    }
+    host-name "vyos"
+    login {
+        user vyos {
+            authentication {
+                encrypted-password "$6$O5gJRlDYQpj$MtrCV9lxMnZPMbcxlU7.FI793MImNHznxGoMFgm3Q6QP3vfKJyOSRCt3Ka/GzFQyW1yZS4NS616NLHaIPPFHc0"
+                plaintext-password ""
+            }
+        }
+    }
+    syslog {
+        global {
+            facility all {
+                level "info"
+            }
+        }
+    }
+}
+
+
+// Warning: Do not remove the following line.
+// vyos-config-version: "bgp@5:broadcast-relay@1:cluster@2:config-management@1:conntrack@5:conntrack-sync@2:container@2:dhcp-relay@2:dhcp-server@11:dhcpv6-server@5:dns-dynamic@4:dns-forwarding@4:firewall@16:flow-accounting@1:https@6:ids@1:interfaces@33:ipoe-server@4:ipsec@13:isis@3:l2tp@9:lldp@2:mdns@1:monitoring@1:nat@8:nat66@3:ntp@3:openconnect@3:openvpn@4:ospf@2:pim@1:policy@8:pppoe-server@11:pptp@5:qos@2:quagga@11:reverse-proxy@1:rip@1:rpki@2:salt@1:snmp@3:ssh@2:sstp@6:system@27:vrf@3:vrrp@4:vyos-accel-ppp@2:wanloadbalance@3:webproxy@2"
+// Release version: 1.5.1

@@ -1,0 +1,51 @@
+# Copyright (C) VyOS Inc.
+#
+# This library is free software; you can redistribute it and/or
+# modify it under the terms of the GNU Lesser General Public
+# License as published by the Free Software Foundation; either
+# version 2.1 of the License, or (at your option) any later version.
+#
+# This library is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+# Lesser General Public License for more details.
+#
+# You should have received a copy of the GNU Lesser General Public License
+# along with this library.  If not, see <http://www.gnu.org/licenses/>.
+
+# T9697: a rule interface without interface-health is rejected on commit.
+# Older releases silently left such an interface out of the rule, and a rule
+# without any of them balanced no traffic. Drop them to keep that behaviour.
+# The 1.5 wan_lb daemon generated nothing for such a rule, not even the
+# connection mark restore, so deleting it does not change behaviour.
+
+from vyos.configtree import ConfigTree
+
+base = ['load-balancing', 'wan']
+
+def migrate(config: ConfigTree) -> None:
+    if not config.exists(base + ['interface-health']) or \
+       not config.exists(base + ['rule']):
+        # Nothing to do
+        return
+
+    health = config.list_nodes(base + ['interface-health'])
+
+    for rule in config.list_nodes(base + ['rule']):
+        rule_base = base + ['rule', rule]
+        if not config.exists(rule_base + ['interface']):
+            continue
+
+        interfaces = config.list_nodes(rule_base + ['interface'])
+        unhealthy = [ifname for ifname in interfaces if ifname not in health]
+        if len(unhealthy) < len(interfaces):
+            for ifname in unhealthy:
+                config.delete(rule_base + ['interface', ifname])
+            continue
+
+        config.delete(rule_base + ['interface'])
+        if not config.exists(rule_base + ['exclude']):
+            config.delete(rule_base)
+
+    if not config.list_nodes(base + ['rule']):
+        config.delete(base + ['rule'])
