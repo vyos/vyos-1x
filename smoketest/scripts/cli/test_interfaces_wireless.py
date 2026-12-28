@@ -562,7 +562,7 @@ class WirelessInterfaceTest(BasicInterfaceTest.TestCase):
         wep_keys = [
             '0123456789',
             'abcdefabcdefabcdefabcdefab',
-            '0123456789abcdef0123456789abcdef',
+            '1111111111',
             '2222222222',
             '3333333333',
         ]
