@@ -95,6 +95,11 @@
                 "parameters": {}
             }
         ],
+{% if allocator is vyos_defined %}
+        "allocator": "{{ allocator }}",
+{% else %}
+        "allocator": "iterative",
+{% endif %}
 {% if shared_network_name is vyos_defined %}
         "shared-networks": {{ shared_network_name | kea_shared_network_json }},
 {% endif %}

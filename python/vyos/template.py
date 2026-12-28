@@ -1103,6 +1103,9 @@ def kea_shared_network_json(shared_networks):
             'user-context': {'enable-ping-check': False}
         }
 
+        if 'allocator' in config:
+            network['allocator'] = config['allocator']
+
         if 'dynamic_dns_update' in config:
             network.update(kea_parse_ddns_settings(config['dynamic_dns_update']))
 
