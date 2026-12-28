@@ -2134,6 +2134,62 @@ class TestPolicy(VyOSUnitTestSHIM.TestCase):
             self.cli_commit()
             table += 1
 
+    def test_route_map_match_list_in_use(self):
+        # T9918: a list referenced by a route-map match must exist - it can be
+        # neither deleted while in use nor referenced before it is defined
+        route_map = 'LIST-IN-USE'
+        access_list = '20'
+        as_path_list = 'ORIGIN'
+        prefix_list = 'PFX-IN-USE'
+        not_defined = '99'
+
+        lists = {
+            'access-list': ['policy', 'access-list', access_list],
+            'access-list6': ['policy', 'access-list6', access_list],
+            'as-path-list': ['policy', 'as-path-list', as_path_list],
+            'prefix-list': ['policy', 'prefix-list', prefix_list],
+        }
+        matches = [
+            (['as-path', as_path_list], 'as-path-list'),
+            (['ip', 'address', 'access-list', access_list], 'access-list'),
+            (['ip', 'nexthop', 'access-list', access_list], 'access-list'),
+            (['ip', 'nexthop', 'prefix-list', prefix_list], 'prefix-list'),
+            (['ip', 'route-source', 'access-list', access_list], 'access-list'),
+            (['ip', 'route-source', 'prefix-list', prefix_list], 'prefix-list'),
+            (['ipv6', 'address', 'access-list', access_list], 'access-list6'),
+        ]
+
+        self.cli_set(lists['access-list'] + ['rule', '10', 'action', 'permit'])
+        self.cli_set(lists['access-list'] + ['rule', '10', 'source', 'any'])
+        self.cli_set(lists['access-list6'] + ['rule', '10', 'action', 'permit'])
+        self.cli_set(lists['access-list6'] + ['rule', '10', 'source', 'any'])
+        self.cli_set(lists['as-path-list'] + ['rule', '10', 'action', 'permit'])
+        self.cli_set(lists['as-path-list'] + ['rule', '10', 'regex', '^$'])
+        self.cli_set(lists['prefix-list'] + ['rule', '10', 'action', 'permit'])
+        self.cli_set(lists['prefix-list'] + ['rule', '10', 'prefix', '192.0.2.0/24'])
+        self.cli_commit()
+
+        for match, list_type in matches:
+            rule_path = base_path + ['route-map', route_map, 'rule', '10']
+            self.cli_set(rule_path + ['action', 'deny'])
+            self.cli_set(rule_path + ['match'] + match)
+            self.cli_commit()
+
+            # Deleting the referenced list must be refused
+            self.cli_delete(lists[list_type])
+            with self.assertRaises(ConfigSessionError):
+                self.cli_commit()
+            self.cli_discard()
+
+            # Referencing a list that does not exist must be refused
+            self.cli_set(rule_path + ['match'] + match[:-1] + [not_defined])
+            with self.assertRaises(ConfigSessionError):
+                self.cli_commit()
+            self.cli_discard()
+
+            self.cli_delete(base_path + ['route-map', route_map])
+            self.cli_commit()
+
 def sort_ip(output):
     o = '\n'.join([' '.join(line.strip().split()) for line in output.strip().splitlines()])
     o = o.splitlines()
