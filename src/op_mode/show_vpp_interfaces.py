@@ -241,7 +241,9 @@ if __name__ == '__main__':
 
     args = parser.parse_args()
 
-    config = ConfigTreeQuery()
+    # Only the running configuration: in configure mode there can be
+    # uncommitted changes
+    config = ConfigTreeQuery().config
     failure = vpp_status.get_failure('vpp')
 
     # The failure handler deletes 'vpp' for a moment and stops VPP: show
@@ -251,7 +253,7 @@ if __name__ == '__main__':
         print(f'VPP is restarting: {reason}' if reason else 'VPP is restarting')
         exit(1)
 
-    if not config.exists('vpp settings interface'):
+    if not config.exists_effective('vpp settings interface'):
         # Not applied at boot, or the failure handler deleted 'vpp' and could
         # not add the previous configuration back
         if failure:
@@ -270,7 +272,9 @@ if __name__ == '__main__':
         exit(1)
 
     # Left out of the running configuration, so missing from the list below
-    failed_at_boot = vpp_status.failed_at_boot()
+    failed_at_boot = vpp_status.failed_at_boot(
+        config.list_effective_nodes('vpp settings interface')
+    )
     if failed_at_boot:
         print('Failed to load at boot:')
         for reason in failed_at_boot:
@@ -293,11 +297,11 @@ if __name__ == '__main__':
 
     if args.iproute:
         vpp_interfaces = []
-        vpp_ethernet = config.list_nodes('vpp settings interface')
+        vpp_ethernet = config.list_effective_nodes('vpp settings interface')
         vpp_interfaces.extend(vpp_ethernet)
-        if config.exists('interfaces vpp'):
-            for iface_type in config.list_nodes('interfaces vpp'):
-                vpp_kernel_interfaces = config.list_nodes(
+        if config.exists_effective('interfaces vpp'):
+            for iface_type in config.list_effective_nodes('interfaces vpp'):
+                vpp_kernel_interfaces = config.list_effective_nodes(
                     f'interfaces vpp {iface_type}'
                 )
                 vpp_interfaces.extend(vpp_kernel_interfaces)

@@ -22,6 +22,7 @@ import traceback
 from datetime import datetime
 
 from vyos.defaults import directories
+from vyos.defaults import config_boot_error
 from vyos.defaults import config_status
 from vyos.configsession import ConfigSession
 from vyos.configsession import ConfigSessionError
@@ -144,7 +145,9 @@ if __name__ == '__main__':
         commit_out = session.commit()
         time_end_commit = datetime.now()
         write_config_status(0)
-    except ConfigSessionError:
+    except ConfigSessionError as e:
+        # Only root can read it: errors can contain values from the configuration
+        write_file(config_boot_error, str(e), defaultonfailure='', mode=0o600)
         # If here, there is no use doing session.discard, as we have no
         # recoverable config environment, and will only throw an error
         write_config_status(1)
