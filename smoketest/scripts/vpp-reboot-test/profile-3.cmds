@@ -1,0 +1,9 @@
+# Profile 3: dataplane tuning
+# cpu-cores 4 matches the 4 CPUs the Makefile isolates (2-5)
+set vpp settings resource-allocation cpu-cores 4
+set vpp settings resource-allocation memory main-heap-size 4G
+set vpp settings resource-allocation memory stats size 256M
+set vpp settings resource-allocation buffers buffers-per-numa 65536
+set vpp settings poll-sleep-usec 100
+set vpp settings ignore-kernel-routes
+set vpp settings logging default-level debug

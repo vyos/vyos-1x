@@ -1,0 +1,18 @@
+# Profile 2: interface tuning
+# The QEMU user-mode NIC has a single queue pair, and virtio under DPDK only
+# accepts polling rx-mode. The NICs carry host_mtu=1500, so MTUs stay below it (T9798).
+set vpp settings interface eth1 num-rx-queues 1
+set vpp settings interface eth1 num-tx-queues 1
+set vpp settings interface eth1 num-rx-desc 2048
+set vpp settings interface eth1 num-tx-desc 2048
+set vpp settings interface-rx-mode polling
+set interfaces ethernet eth1 mtu 1400
+set interfaces ethernet eth1 vif 100 mtu 1400
+set interfaces ethernet eth1 vif 200 mtu 1300
+# eth0 gets values different from eth1, so settings swapped or lost on one
+# NIC show up; its queues stay at the default
+set vpp settings interface eth0 num-rx-desc 512
+set vpp settings interface eth0 num-tx-desc 512
+set interfaces ethernet eth0 mtu 1450
+set interfaces ethernet eth0 vif 300 mtu 1400
+set interfaces ethernet eth0 vif 400 mtu 1450
