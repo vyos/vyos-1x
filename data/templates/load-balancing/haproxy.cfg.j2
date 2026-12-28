@@ -83,13 +83,25 @@ frontend {{ front }}
 {%             endfor %}
 {%         endif %}
 {%         set ssl_directive = 'ssl' if ssl_front else '' %}
+{%         set alpn_front = '' %}
+{%         if front_config.mode == 'http' and front_config.alpn is vyos_defined %}
+{%             set alpn_list = (['h2'] if 'http2' in front_config.alpn else []) + (['http/1.1'] if 'http1.1' in front_config.alpn else []) %}
+{%             if ssl_front %}
+{%                 set alpn_front = 'alpn ' ~ alpn_list | join(',') %}
+{%             elif alpn_list == ['h2'] %}
+{%                 set alpn_front = 'proto h2' %}
+{%             elif alpn_list == ['http/1.1'] %}
+{#                 Without "proto h1" a cleartext bind upgrades to HTTP/2 on an HTTP/2 preface #}
+{%                 set alpn_front = 'proto h1' %}
+{%             endif %}
+{%         endif %}
 {%         if front_config.listen_address is vyos_defined %}
 {%             for address, server_config in front_config.listen_address.items() %}
 {%                 set address, _, interface = address.partition('%') %}
-    bind {{ address | bracketize_ipv6 }}:{{ front_config.port }} {{ 'interface ' ~ interface if interface }} {{ ssl_directive }} {{ ssl_front | join(' ') }} {{ 'accept-proxy' if server_config.accept_proxy is vyos_defined }}
+    bind {{ address | bracketize_ipv6 }}:{{ front_config.port }} {{ 'interface ' ~ interface if interface }} {{ ssl_directive }} {{ ssl_front | join(' ') }} {{ alpn_front }} {{ 'accept-proxy' if server_config.accept_proxy is vyos_defined }}
 {%             endfor %}
 {%         else %}
-    bind [::]:{{ front_config.port }} v4v6 {{ ssl_directive }} {{ ssl_front | join(' ') }}
+    bind [::]:{{ front_config.port }} v4v6 {{ ssl_directive }} {{ ssl_front | join(' ') }} {{ alpn_front }}
 {%         endif %}
 {%         if front_config.logging is vyos_defined %}
 {%             for facility, facility_config in front_config.logging.facility.items() %}
@@ -257,6 +269,15 @@ backend {{ back }}
 {#             With checks-only, TLS is used for health checks but forwarded traffic stays untouched (e.g. TCP passthrough to TLS backends) #}
 {%             set ssl_keyword = 'check-ssl' if back_config.ssl.checks_only is vyos_defined else 'ssl' %}
 {%             set ssl_back =  ssl_keyword ~ ' ca-file /run/haproxy/' ~ back_config.ssl.ca_certificate ~ '.pem' if back_config.ssl.ca_certificate is vyos_defined else (ssl_keyword ~ ' verify none' if back_config.ssl.no_verify is vyos_defined else '') %}
+{%             set alpn_back = '' %}
+{%             if back_config.mode == 'http' and back_config.alpn is vyos_defined and 'http2' in back_config.alpn %}
+{%                 set alpn_list = ['h2'] + (['http/1.1'] if 'http1.1' in back_config.alpn else []) %}
+{%                 if ssl_back and ssl_keyword == 'ssl' %}
+{%                     set alpn_back = 'alpn ' ~ alpn_list | join(',') %}
+{%                 elif alpn_list == ['h2'] %}
+{%                     set alpn_back = 'proto h2' %}
+{%                 endif %}
+{%             endif %}
 {%             for server, server_config in back_config.server.items() %}
 {%                 set address = server_config.address %}
 {%                 set port = server_config.port %}
@@ -280,6 +301,9 @@ backend {{ back }}
 {%                 endif %}
 {%                 if ssl_back %}
 {%                     set _ = flags.append(ssl_back) %}
+{%                 endif %}
+{%                 if alpn_back %}
+{%                     set _ = flags.append(alpn_back) %}
 {%                 endif %}
     server {{ server }} {{ address }}:{{ port }} {{ flags | select | join(' ') }}
 {%             endfor %}

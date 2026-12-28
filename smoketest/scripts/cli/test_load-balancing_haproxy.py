@@ -28,6 +28,7 @@ from vyos.template import get_default_port
 from vyos.utils.process import call
 from vyos.utils.process import cmdl
 from vyos.utils.process import process_named_running
+from vyos.utils.process import rc_cmd
 from vyos.utils.file import read_file
 from vyos.utils.misc import wait_for
 from vyos.utils.network import check_port_availability
@@ -474,6 +475,124 @@ class TestLoadBalancingReverseProxy(VyOSUnitTestSHIM.TestCase):
         self.cli_set(base_path + ['backend', haproxy_backend_name, 'health-check', 'ldap'])
         with self.assertRaises(ConfigSessionError) as e:
             self.cli_commit()
+
+    def assert_alpn_negotiated(self, protocol):
+        """Offer h2 and http/1.1 to the frontend, wait until it picks protocol"""
+        # Bounded by timeout(1), a hung handshake is killed and retried
+        command = (
+            f'timeout 5 openssl s_client -connect 127.0.0.1:{haproxy_service_port} '
+            '-alpn h2,http/1.1 </dev/null'
+        )
+        self.assertTrue(
+            wait_for(
+                lambda: f'ALPN protocol: {protocol}\n' in rc_cmd(command)[1],
+                interval=0.5,
+                timeout=10,
+            ),
+            f'ALPN protocol "{protocol}" not negotiated',
+        )
+
+    def test_reverse_proxy_alpn(self):
+        front_path = base_path + ['service', haproxy_service_name]
+        back_path = base_path + ['backend', haproxy_backend_name]
+
+        self.configure_pki()
+        self.base_config()
+        self.cli_set(front_path + ['ssl', 'certificate', 'smoketest'])
+        self.cli_commit()
+
+        # HTTP/1.1 only by default, HAProxy would offer h2 otherwise
+        config = parse_haproxy_config()
+        self.assertIn(
+            f'bind [::]:{haproxy_service_port} v4v6 ssl crt /run/haproxy/smoketest.pem alpn http/1.1',
+            config[f'frontend {haproxy_service_name}'],
+        )
+        self.assertNotIn('alpn', config[f'backend {haproxy_backend_name}'])
+        self.assert_alpn_negotiated('http/1.1')
+
+        # A set value replaces the default, so both must be set
+        self.cli_set(front_path + ['alpn', 'http1.1'])
+        self.cli_set(front_path + ['alpn', 'http2'])
+        self.cli_commit()
+        config = parse_haproxy_config()
+        self.assertIn(
+            'ssl crt /run/haproxy/smoketest.pem alpn h2,http/1.1',
+            config[f'frontend {haproxy_service_name}'],
+        )
+        self.assert_alpn_negotiated('h2')
+
+        # HTTP/2 only
+        self.cli_delete(front_path + ['alpn', 'http1.1'])
+        self.cli_commit()
+        config = parse_haproxy_config()
+        self.assertIn(
+            'ssl crt /run/haproxy/smoketest.pem alpn h2',
+            config[f'frontend {haproxy_service_name}'],
+        )
+        self.assertNotIn('http/1.1', config[f'frontend {haproxy_service_name}'])
+        self.assert_alpn_negotiated('h2')
+
+        # Without TLS, HTTP/2 only means cleartext h2
+        self.cli_delete(front_path + ['ssl'])
+        self.cli_commit()
+        config = parse_haproxy_config()
+        # Empty ssl options leave extra spaces on the bind line
+        self.assertRegex(
+            config[f'frontend {haproxy_service_name}'],
+            rf'bind \[::\]:{haproxy_service_port} v4v6\s+proto h2\b',
+        )
+
+        # Both protocols: HAProxy detects cleartext HTTP/2 on its own
+        self.cli_set(front_path + ['alpn', 'http1.1'])
+        self.cli_commit()
+        config = parse_haproxy_config()
+        self.assertNotIn('proto', config[f'frontend {haproxy_service_name}'])
+
+        # HTTP/1.1 only must not upgrade to cleartext HTTP/2
+        self.cli_delete(front_path + ['alpn', 'http2'])
+        self.cli_commit()
+        config = parse_haproxy_config()
+        # Empty ssl options leave extra spaces on the bind line
+        self.assertRegex(
+            config[f'frontend {haproxy_service_name}'],
+            rf'bind \[::\]:{haproxy_service_port} v4v6\s+proto h1\b',
+        )
+        self.cli_set(front_path + ['alpn', 'http2'])
+        self.cli_delete(front_path + ['alpn', 'http1.1'])
+
+        # Backend over TLS negotiates the protocol with ALPN
+        self.cli_set(back_path + ['ssl', 'no-verify'])
+        self.cli_set(back_path + ['alpn', 'http1.1'])
+        self.cli_set(back_path + ['alpn', 'http2'])
+        self.cli_commit()
+        config = parse_haproxy_config()
+        self.assertIn(
+            f'server {haproxy_backend_name} 192.0.2.11:9090 send-proxy ssl verify none alpn h2,http/1.1',
+            config[f'backend {haproxy_backend_name}'],
+        )
+
+        # Without TLS, both protocols cannot be negotiated
+        self.cli_delete(back_path + ['ssl'])
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+        self.cli_delete(back_path + ['alpn', 'http1.1'])
+        self.cli_commit()
+        config = parse_haproxy_config()
+        self.assertIn(
+            f'server {haproxy_backend_name} 192.0.2.11:9090 send-proxy proto h2',
+            config[f'backend {haproxy_backend_name}'],
+        )
+
+        # HTTP/2 requires http mode
+        self.cli_set(back_path + ['mode', 'tcp'])
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+        self.cli_set(back_path + ['mode', 'http'])
+        self.cli_set(front_path + ['mode', 'tcp'])
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+        self.cli_set(front_path + ['mode', 'http'])
+        self.cli_commit()
 
     def test_reverse_proxy_tcp_mode(self):
         frontend = 'tcp_8443'
