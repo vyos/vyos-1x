@@ -331,31 +331,17 @@ class EthernetInterfaceTest(BasicInterfaceTest.TestCase):
             # Disable flow-control
             self.cli_set(self._base_path + [interface, 'disable-flow-control'])
 
-            # Ask the same capability check the CLI commit itself uses,
-            # rather than a raw ethtool --show-pause probe: some drivers
-            # (virtio_net, vmxnet3, xen_netfront, ...) support querying
-            # pause parameters but not changing them, so a bare --show-pause
-            # exit code is not a reliable predictor of whether the commit
-            # will succeed.
-            if not ethtool.check_flow_control():
-                with self.assertRaises(ConfigSessionError):
-                    self.cli_commit()
-                # the failed commit leaves disable-flow-control staged in
-                # the candidate config (commit() does not auto-rollback) -
-                # discard it so it doesn't leak into the next interface
-                self.cli_discard()
-            else:
+            # Adapters which can not change flow-control only render a
+            # warning, the commit itself must succeed
+            self.cli_commit()
+
+            if ethtool.check_flow_control():
+                # Not all drivers report pause autoneg independently of the
+                # link autoneg state (i40e, ice) - only check RX/TX pause
                 out, err = popen(f'sudo ethtool --json --show-pause {interface}')
                 out = loads(out)
-                # Flow control is on
-                self.assertTrue(out[0]['autonegotiate'])
-
-                # commit change on CLI to disable-flow-control and re-test
-                self.cli_commit()
-
-                out, err = popen(f'sudo ethtool --json --show-pause {interface}')
-                out = loads(out)
-                self.assertFalse(out[0]['autonegotiate'])
+                self.assertFalse(out[0]['rx'])
+                self.assertFalse(out[0]['tx'])
 
     def test_ethtool_evpn_uplink_tracking(self):
         for interface in self._interfaces:

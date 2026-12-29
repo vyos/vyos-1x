@@ -360,10 +360,9 @@ def verify_flow_control(ethernet: dict, ethtool: Ethtool):
     :param ethtool: Ethernet object
     :type ethtool: Ethtool
     """
-    if 'disable_flow_control' in ethernet:
+    if 'disable_flow_control' in ethernet and 'flow_control_changed' in ethernet:
         if not ethtool.check_flow_control():
-            raise ConfigError(
-                'Adapter does not support changing flow-control settings!')
+            Warning('Adapter does not support changing flow-control settings!')
 
 
 def verify_ring_buffer(ethernet: dict, ethtool: Ethtool):
