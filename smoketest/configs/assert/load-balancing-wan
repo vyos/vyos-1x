@@ -1,0 +1,16 @@
+set interfaces ethernet eth0 address '192.168.0.1/24'
+set interfaces ethernet eth1 address '192.0.2.10/24'
+set interfaces ethernet eth2 address '198.51.100.10/24'
+set load-balancing wan interface-health eth1 failure-count '1'
+set load-balancing wan interface-health eth1 nexthop '192.0.2.1'
+set load-balancing wan interface-health eth1 success-count '1'
+set load-balancing wan interface-health eth1 test 10 target '192.0.2.1'
+set load-balancing wan interface-health eth1 test 10 type 'ping'
+set load-balancing wan rule 10 inbound-interface 'eth0'
+set load-balancing wan rule 10 interface eth1 weight '2'
+set load-balancing wan rule 10 protocol 'all'
+set load-balancing wan rule 30 destination address '203.0.113.0/24'
+set load-balancing wan rule 30 exclude
+set load-balancing wan rule 30 inbound-interface 'eth0'
+set load-balancing wan rule 30 protocol 'all'
+set load-balancing wan sticky-connections inbound
