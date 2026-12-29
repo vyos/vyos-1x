@@ -419,6 +419,35 @@ def get_eth_mac(iface_name: str) -> str:
         raise FileNotFoundError(f'Interface {iface_name} not found')
 
 
+def get_hv_vf(mac: str) -> dict[str, str] | None:
+    """Find the accelerated networking VF of a Hyper-V NIC, which has the same MAC
+
+    Args:
+        mac (str): MAC address the NIC had before VPP took it
+
+    Returns:
+        dict[str, str] | None: VF interface name, kernel driver, PCI address and
+            MAC address, or None if the NIC has no VF
+    """
+    for netdev in Path('/sys/class/net').iterdir():
+        # Only PCI devices: the synthetic NIC, the LCP tap and its VLANs can
+        # have the same MAC
+        try:
+            subsystem = (netdev / 'device/subsystem').resolve(strict=True)
+            if subsystem.name == 'pci' and get_eth_mac(netdev.name) == mac:
+                return {
+                    'ifname': netdev.name,
+                    'driver': (netdev / 'device/driver').resolve(strict=True).name,
+                    'dev_id': (netdev / 'device').resolve(strict=True).name,
+                    'mac': mac,
+                }
+        except OSError:
+            # Not a VF (e.g. a virtual interface), or it has just disappeared:
+            # nothing to do for it, check the next one
+            continue
+    return None
+
+
 def xdp_remove(iface_name: str) -> None:
     """Remove XDP BPF program from an interface
 
@@ -428,14 +457,18 @@ def xdp_remove(iface_name: str) -> None:
     run(['ip', 'link', 'set', iface_name, 'xdp', 'off'])
 
 
-def set_status(iface_name: str, status: str) -> None:
+def set_status(iface_name: str, status: str, check: bool = False) -> None:
     """Set interface status
 
     Args:
         iface_name (str): name of an interface
         status (str): status - "up" or "down"
+        check (bool, optional): raise an error if it fails. Defaults to False.
+
+    Raises:
+        CalledProcessError: the status was not set and check is True
     """
-    run(['ip', 'link', 'set', iface_name, status])
+    run(['ip', 'link', 'set', iface_name, status], check=check)
 
 
 def flush_ip(iface_name: str) -> None:

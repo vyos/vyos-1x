@@ -81,8 +81,9 @@ def _checkers() -> tuple[type[Checker], ...]:
     # pylint: disable=import-outside-toplevel
     from vyos.vpp.state_check.interfaces import InterfaceChecker
     from vyos.vpp.state_check.dpdk import DpdkChecker
+    from vyos.vpp.state_check.hyperv import HypervVfChecker
 
-    return (InterfaceChecker, DpdkChecker)
+    return (InterfaceChecker, DpdkChecker, HypervVfChecker)
 
 
 def run_checks(config, vpp, checker=None) -> list[Mismatch]:
