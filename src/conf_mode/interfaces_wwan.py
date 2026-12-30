@@ -137,7 +137,7 @@ def apply(wwan):
     if is_systemd_service_active(service_name) and (
             'shutdown_required' in wwan or not is_wwan_connected(wwan['ifname'])):
         # Number of bearers is limited - always disconnect first
-        modem_disconnect(wwan['ifname'])
+        modem_disconnect(wwan['ifname'], quiet=True)
 
     w = WWANIf(wwan['ifname'])
 
