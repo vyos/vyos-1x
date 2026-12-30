@@ -101,6 +101,8 @@ class VPPGREInterface(Interface, VPPInterface):
                 tunnel={
                     'src': gre.tunnel.src,
                     'dst': gre.tunnel.dst,
+                    # VPP needs the type to find the tunnel
+                    'type': gre.tunnel.type,
                     'key': gre.tunnel.key,
                 },
             )

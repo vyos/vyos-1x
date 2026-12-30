@@ -548,6 +548,19 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         self.assertTrue(os.path.isdir(f'/sys/class/net/{interface_gre}'))
         self.assertEqual(address, current_address)
 
+        # change the tunnel type
+        self.cli_set(gre_path + [interface_gre, 'tunnel-type', 'teb'])
+        self.cli_commit()
+
+        # change the tunnel type again: the "teb" tunnel must be replaced
+        self.cli_set(gre_path + [interface_gre, 'tunnel-type', 'erspan'])
+        self.cli_commit()
+
+        _, out = rc_cmd('sudo vppctl show gre tunnel')
+        self.assertIn('payload ERSPAN', out)
+        self.assertNotIn('payload TEB', out)
+        self.assertEqual(address, get_address(interface_gre))
+
         # delete gre interface
         self.cli_delete(gre_path + [interface_gre])
         self.cli_commit()
