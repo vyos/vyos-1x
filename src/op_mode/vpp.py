@@ -553,12 +553,16 @@ def _process_state() -> str:
 
 
 def _get_status_raw() -> dict:
+    # Only the running configuration: in configure mode there can be
+    # uncommitted changes
+    config = ConfigTreeQuery().config
+    vpp_nics = config.list_effective_nodes(['vpp', 'settings', 'interface'])
     failure = vpp_status.get_failure('vpp')
     data = {
         'process': _process_state(),
         'reason': failure.get('reason'),
         # Left out of the running configuration, so the checks below miss them
-        'failed': vpp_status.failed_at_boot(),
+        'failed': vpp_status.failed_at_boot(vpp_nics),
     }
     if data['reason'] and failure.get('at_boot'):
         data['reason'] = f"failed at boot: {data['reason']}"
@@ -567,8 +571,7 @@ def _get_status_raw() -> dict:
     # that temporary state
     if data['process'] == 'restarting':
         return {**data, 'configuration': 'restoring'}
-    config = ConfigTreeQuery()
-    if not config.exists(['vpp']):
+    if not config.exists_effective(['vpp']):
         # Not applied at boot, or the failure handler could not add it back
         failed = failure or data['failed']
         return {**data, 'configuration': 'failed' if failed else 'not configured'}
@@ -580,7 +583,7 @@ def _get_status_raw() -> dict:
     except Exception as e:  # pylint: disable=broad-exception-caught
         reason = f'cannot connect to the VPP API: {e}'
         return {**data, 'configuration': 'unknown', 'reason': reason}
-    problems = _problems(run_checks(config.config, vpp))
+    problems = _problems(run_checks(config, vpp))
     # A VPP failure while VPP runs, e.g. a dependent that failed
     partial = problems or data['failed'] or failure
     configuration = 'partially applied' if partial else 'applied'
