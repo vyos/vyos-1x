@@ -607,9 +607,27 @@ class PPPoEInterfaceTest(VyOSUnitTestSHIM.TestCase):
         self.cli_set(
             base_path + [interface, 'source-interface', self._source_interface]
         )
-        self.cli_set(base_path + [interface, 'ipv6', 'address', 'autoconf'])
         self.cli_set(base_path + [interface, 'connect-on-demand'])
         self.cli_set(base_path + [interface, 'default-route-distance', distance])
+
+        # T9713: pppd exits in demand mode whenever IPv6 is enabled
+        for option in [['ipv6', 'address', 'autoconf'],
+                       ['ipv6', 'address', 'interface-identifier', '::1'],
+                       ['ipv6', 'adjust-mss', 'clamp-mss-to-pmtu'],
+                       ['ipv6', 'disable-forwarding'],
+                       ['dhcpv6-options', 'pd', '0', 'length', '56'],
+                       ['address', 'dhcpv6']]:
+            self.cli_set(base_path + [interface] + option)
+            with self.assertRaises(ConfigSessionError):
+                self.cli_commit()
+            self.cli_delete(base_path + [interface, option[0]])
+
+        # Deleting the last IPv6 option leaves an empty "ipv6 address" node
+        self.cli_set(base_path + [interface, 'ipv6', 'address', 'autoconf'])
+        self.cli_delete(base_path + [interface, 'ipv6', 'address', 'autoconf'])
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+        self.cli_delete(base_path + [interface, 'ipv6'])
         self.cli_commit()
 
         default_route = rf'ip route 0.0.0.0/0 {interface} tag 210 {distance}'
@@ -619,13 +637,13 @@ class PPPoEInterfaceTest(VyOSUnitTestSHIM.TestCase):
         peer = read_file(config_file.format(interface)).splitlines()
         self.assertIn('demand', peer)
         self.assertIn('nodefaultroute', peer)
-        self.assertIn('nodefaultroute6', peer)
+        self.assertIn('noipv6', peer)
         self.assertNotIn('defaultroute', peer)
         self.assertNotIn('defaultroute6', peer)
 
         frrconfig = self.getFRRconfig('')
         self.assertIn(default_route, frrconfig)
-        self.assertIn(default_route6, frrconfig)
+        self.assertNotIn(default_route6, frrconfig)
 
         self.cli_set(base_path + [interface, 'no-default-route'])
         self.cli_commit()
@@ -633,7 +651,7 @@ class PPPoEInterfaceTest(VyOSUnitTestSHIM.TestCase):
         peer = read_file(config_file.format(interface)).splitlines()
         self.assertIn('demand', peer)
         self.assertIn('nodefaultroute', peer)
-        self.assertIn('nodefaultroute6', peer)
+        self.assertIn('noipv6', peer)
         self.assertNotIn('defaultroute', peer)
         self.assertNotIn('defaultroute6', peer)
 
