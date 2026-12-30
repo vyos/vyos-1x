@@ -61,7 +61,8 @@ ac-name={{ access_concentrator }}
 interface={{ iface }}{{ vpp_cp_opt }}
 {%         else %}
 {%             for vlan in iface_config.vlan %}
-interface=re:^{{ iface }}\.{{ vlan | range_to_regex }}$
+{#                 vpp-cp is set for every VLAN interface that matches the regex #}
+interface=re:^{{ iface }}\.{{ vlan | range_to_regex }}${{ vpp_cp_opt }}
 {%             endfor %}
 {%             if iface_config.combined is vyos_defined %}
 interface={{ iface }}{{ vpp_cp_opt }}

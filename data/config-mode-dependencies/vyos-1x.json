@@ -24,7 +24,8 @@
     "interfaces_ethernet": {
         "firewall": ["firewall"],
         "mpls": ["protocols_mpls"],
-        "static_arp": ["protocols_static_arp"]
+        "static_arp": ["protocols_static_arp"],
+        "pppoe_server": ["service_pppoe-server"]
     },
     "interfaces_geneve": {
         "firewall": ["firewall"],
