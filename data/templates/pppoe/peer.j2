@@ -4,6 +4,9 @@
 # Require peer to provide the local IP address if it is not
 # specified explicitly in the config file.
 noipdefault
+{% if local_address is vyos_defined or remote_address is vyos_defined %}
+{{ local_address if local_address is vyos_defined }}:{{ remote_address if remote_address is vyos_defined }}
+{% endif %}
 
 # Don't show the password in logfiles:
 hide-password
@@ -71,6 +74,9 @@ holdoff {{ holdoff }}
 
 {% if connect_on_demand is vyos_defined %}
 demand
+{%     if idle_timeout is vyos_defined %}
+idle {{ idle_timeout }}
+{%     endif %}
 {% endif %}
 # Default routes are installed by FRR so default-route-distance applies
 nodefaultroute

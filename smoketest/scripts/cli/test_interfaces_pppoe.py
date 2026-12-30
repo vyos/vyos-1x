@@ -733,6 +733,58 @@ class PPPoEInterfaceTest(VyOSUnitTestSHIM.TestCase):
                          msg=f'Dialed {interface} took over the default route')
         self.assertTrue(session_active(), msg='PPPoE session dropped')
 
+    def test_pppoe_connect_on_demand_idle_timeout(self):
+        # T9712: idle-timeout, local-address and remote-address were accepted
+        # on the CLI but never handed to pppd
+        interface = self._interfaces[0]
+        user, passwd = self.u_p_dict[interface]
+        idle_timeout = 5
+        local_address = '100.64.77.15'
+        remote_address = '100.64.77.1'
+
+        self.cli_set(base_path + [interface, 'authentication', 'username', user])
+        self.cli_set(base_path + [interface, 'authentication', 'password', passwd])
+        self.cli_set(
+            base_path + [interface, 'source-interface', self._source_interface]
+        )
+        self.cli_set(base_path + [interface, 'connect-on-demand'])
+        self.cli_set(base_path + [interface, 'idle-timeout', str(idle_timeout)])
+        self.cli_commit()
+
+        peer = read_file(config_file.format(interface)).splitlines()
+        self.assertIn('demand', peer)
+        self.assertIn(f'idle {idle_timeout}', peer)
+
+        self.assertTrue(wait_for_interface(interface),
+                        msg=f'Interface {interface} not found after {connect_timeout} seconds!')
+
+        def session_active() -> bool:
+            return any(s['username'] == user and s['state'] == 'active'
+                       for s in get_pppoe_server_sessions())
+
+        # A single packet out of the interface triggers the dial. Its source is
+        # the pre-dial placeholder address, so no reply is expected
+        rc_cmd(f'ping -I {interface} -c 1 -W 1 {pppoe_server_gateway}')
+        self.assertTrue(wait_for(session_active, timeout=connect_timeout),
+                        msg=f'PPPoE server lists no active session for {user}')
+
+        # pppd hangs up once the link has been idle for idle-timeout seconds
+        self.assertTrue(wait_for(lambda: not session_active(),
+                                 timeout=idle_timeout + connect_timeout),
+                        msg=f'{interface} still connected after idle-timeout')
+
+        self.cli_set(base_path + [interface, 'local-address', local_address])
+        self.cli_set(base_path + [interface, 'remote-address', remote_address])
+        self.cli_commit()
+
+        peer = read_file(config_file.format(interface)).splitlines()
+        self.assertIn(f'{local_address}:{remote_address}', peer)
+
+        # In demand mode pppd configures the addresses before dialing
+        self.assertTrue(wait_for(lambda: local_address in
+                                 get_interface_addresses(interface, 'inet')),
+                        msg=f'{interface} did not get local-address {local_address}')
+
     def test_pppoe_default_route_survives_static_deletion(self):
         # T6991/T9054: The PPPoE default route must not be withdrawn from FRR
         # when "protocols static" is deleted - only the statically configured
