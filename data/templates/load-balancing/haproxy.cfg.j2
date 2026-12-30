@@ -42,7 +42,9 @@ defaults
     timeout connect {{ timeout.connect }}s
     timeout client {{ timeout.client }}s
     timeout server {{ timeout.server }}s
+{% if timeout.tunnel is vyos_defined %}
     timeout tunnel {{ timeout.tunnel }}s
+{% endif %}
     errorfile 400 /etc/haproxy/errors/400.http
     errorfile 403 /etc/haproxy/errors/403.http
     errorfile 408 /etc/haproxy/errors/408.http
