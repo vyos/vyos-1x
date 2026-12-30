@@ -180,7 +180,8 @@ class EthernetIf(Interface):
         Changes the pause parameters of the specified Ethernet device.
 
         @param enable: true -> enable pause frames, false -> disable pause frames
-        @param warn: display a warning if the driver does not support the change
+        @param warn: CLI node changed in this commit - display a warning if the
+                     driver does not support the change
 
         Example:
         >>> from vyos.ifconfig import EthernetIf
@@ -198,11 +199,19 @@ class EthernetIf(Interface):
             )
             return False
 
+        autoneg = f'autoneg {enable} '
+        if self.ethtool.check_pause_autoneg_follows_link():
+            # Changing pause parameters restarts the link on these drivers,
+            # only apply it when the CLI node changed in this commit
+            if not warn:
+                return None
+            autoneg = ''
+
         current = self.ethtool.get_flow_control()
         if current != enable:
             # Assemble command executed on system. Unfortunately there is no way
             # to change this setting via sysfs
-            cmd = f'ethtool --pause {ifname} autoneg {enable} tx {enable} rx {enable}'
+            cmd = f'ethtool --pause {ifname} {autoneg}tx {enable} rx {enable}'
             output, code = self._popen(cmd)
             if code and warn:
                 Warning(f'could not change "{ifname}" flow control setting!')

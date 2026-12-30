@@ -26,6 +26,10 @@ _drivers_without_speed_duplex_flow = ['vmxnet3', 'virtio_net', 'xen_netfront',
                                       'iavf', 'ice', 'i40e', 'hv_netvsc', 'veth', 'ixgbevf',
                                       'tun', 'vif']
 
+# These drivers report the link autoneg state as pause autoneg and reject any
+# "ethtool --pause autoneg" request that differs from it
+_drivers_pause_autoneg_follows_link = ['i40e', 'ice']
+
 _drivers_without_mac_change = ['ena']
 # enable interface bonding will change the interface MAC address, thus all drivers
 # not supporting MAC address change, also do not support bonding
@@ -224,15 +228,20 @@ class Ethtool:
 
     def check_flow_control(self):
         """ Check if the NIC supports flow-control """
-        if self.get_driver_name() in _drivers_without_speed_duplex_flow:
-            return False
         return bool(self._flow_control)
+
+    def check_pause_autoneg_follows_link(self):
+        """ Check if pause autoneg is bound to the link autoneg state """
+        return self.get_driver_name() in _drivers_pause_autoneg_follows_link
 
     def get_flow_control(self):
         if self._flow_control == None:
             raise ValueError('Interface does not support changing '\
                              'flow-control settings!')
 
+        if self.check_pause_autoneg_follows_link():
+            fc = self._flow_control
+            return 'on' if fc['rx'] or fc['tx'] else 'off'
         return 'on' if bool(self._flow_control['autonegotiate']) else 'off'
 
     def get_channels(self, rx_tx_comb):
