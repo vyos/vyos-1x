@@ -129,6 +129,7 @@ class TestCheckEsp(unittest.TestCase):
         self.esp_write({f'{self.loader}/shimx64.efi': shim,
                         f'{self.loader}/grubx64.efi': grub,
                         efi.ESP_GRUB_CFG: b'configfile $prefix/grub.cfg',
+                        efi.ESP_GRUB_CFG_DEBIAN: b'configfile $prefix/grub.cfg',
                         'EFI/BOOT/BOOTX64.EFI': shim,
                         'EFI/BOOT/grubx64.efi': grub})
 
@@ -157,6 +158,17 @@ class TestCheckEsp(unittest.TestCase):
     def test_missing_grub_cfg_is_outdated(self):
         self.secure_boot_layout(self.shim, self.grub)
         (self.esp / efi.ESP_GRUB_CFG).unlink()
+        self.assertEqual(self.check(), efi.EspResult.OUTDATED)
+
+    def test_missing_debian_stub_is_outdated(self):
+        # written before the copy to EFI/debian existed
+        self.secure_boot_layout(self.shim, self.grub)
+        (self.esp / efi.ESP_GRUB_CFG_DEBIAN).unlink()
+        self.assertEqual(self.check(), efi.EspResult.OUTDATED)
+
+    def test_stale_debian_stub_is_outdated(self):
+        self.secure_boot_layout(self.shim, self.grub)
+        (self.esp / efi.ESP_GRUB_CFG_DEBIAN).write_bytes(b'search.fs_uuid other')
         self.assertEqual(self.check(), efi.EspResult.OUTDATED)
 
     def test_older_loader_is_outdated(self):

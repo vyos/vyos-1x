@@ -58,6 +58,11 @@ class TestEfiBootloader(unittest.TestCase):
             # without it the signed GRUB stops at its prompt
             with self.subTest(esp=esp, file=efi.ESP_GRUB_CFG):
                 self.assertTrue(os.path.isfile(f'{mountpoint}/{efi.ESP_GRUB_CFG}'))
+            # otherwise the signed GRUB loads an attached install medium
+            with self.subTest(esp=esp, file=efi.ESP_GRUB_CFG_DEBIAN):
+                self.assertTrue(cmp(f'{mountpoint}/{efi.ESP_GRUB_CFG}',
+                                    f'{mountpoint}/{efi.ESP_GRUB_CFG_DEBIAN}',
+                                    shallow=False))
 
     def test_boot_entry_starts_shim(self):
         # firmware refuses the Debian signed GRUB with Secure Boot enabled
