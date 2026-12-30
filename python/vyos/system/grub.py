@@ -92,6 +92,15 @@ def install(drive_path: str, boot_dir: str, efi_dir: str, id: str = 'VyOS', chro
         ]
     )
 
+    # Debian's signed GRUB has /EFI/debian built in as prefix. Without a
+    # grub.cfg there it searches all drives for /.disk/info and loads the
+    # menu of an attached install medium instead.
+    esp = f'{chroot}{efi_dir}'
+    stub = Path(f'{esp}/EFI/{id}/grub.cfg')
+    if stub.is_file():
+        Path(f'{esp}/EFI/debian').mkdir(exist_ok=True)
+        copy2(stub, f'{esp}/EFI/debian/grub.cfg')
+
 
 def gen_version_uuid(version_name: str) -> str:
     """Generate unique ID from version name
