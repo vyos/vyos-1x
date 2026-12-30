@@ -123,6 +123,8 @@ class Interface(Control):
     # WireGuard to modify their display behaviour
     OperationalClass = Operational
 
+    rpf_sets = ['rpfilter_strict_ifaces', 'rpfilter_loose_ifaces', 'rpfilter_strict']
+
     options = ['debug', 'create']
     default = {
         'debug': True,
@@ -937,42 +939,71 @@ class Interface(Control):
             return None
         return self.set_interface('ipv4_directed_broadcast', forwarding)
 
-    def _get_nft_set_elements(self, family, table, set_name):
-        """Return elements of an nftables set, or [] if none are present."""
-        tmp = json.loads(self._cmdl(['nft', '-j', 'list', 'set', family, table, set_name]))
-        elems = dict_search('set.elem', tmp['nftables'][1], []) or []
-        # nft may return a bare value for a single element instead of a list
-        if not isinstance(elems, list):
-            elems = [elems]
-        return elems
-
-    def _get_nft_rule_handles(self, family, table, chain, set_name):
-        """Return handles of all rules referencing set_name."""
-        handles = []
-        tmp = json.loads(self._cmdl(['nft', '-j', 'list', 'chain', family, table, chain]))
-        for entry in tmp.get('nftables', []):
+    def _get_rpf_state(self, family):
+        """Return the source validation state of the raw table: elements of
+        the strict/loose interface sets and the strict map, and the handles
+        of the vyos_rpfilter rules referencing each interface set."""
+        table = json.loads(self._cmdl(['nft', '-j', 'list', 'table', family, 'raw']))
+        elems = {}
+        handles = {'rpfilter_strict_ifaces': [], 'rpfilter_loose_ifaces': []}
+        for entry in table.get('nftables', []):
+            for kind in ['set', 'map']:
+                if kind not in entry or entry[kind]['name'] not in self.rpf_sets:
+                    continue
+                items = entry[kind].get('elem', [])
+                if kind == 'map':
+                    items = [key for key, _ in items]
+                # an element with a counter is {'elem': {'val': ...}}
+                elems[entry[kind]['name']] = [
+                    item['elem']['val'] if isinstance(item, dict) else item
+                    for item in items
+                ]
             rule = entry.get('rule')
-            if not rule:
-                continue
-            if set_name in json.dumps(rule.get('expr', [])):
-                handles.append(str(rule['handle']))
-        return handles
+            if rule and rule.get('chain') == 'vyos_rpfilter':
+                expr = json.dumps(rule.get('expr', []))
+                for set_name, set_handles in handles.items():
+                    if set_name in expr:
+                        set_handles.append(str(rule['handle']))
+        return elems, handles
 
-    def _get_rpf_interface_rules(self, family):
-        return self._get_nft_set_elements(family, 'raw', 'rpfilter_strict_ifaces'), self._get_nft_set_elements(family, 'raw', 'rpfilter_loose_ifaces')
+    def _set_source_validation(self, family, mode):
+        # Don't allow for netns yet
+        if 'netns' in self.config:
+            return None
 
-    def _set_rpf_rule_deletes(self, family, rpf_dict, strict_needs_rule, loose_needs_rule):
-        if strict_needs_rule:
-            handles = self._get_nft_rule_handles(family, 'raw', 'vyos_rpfilter', 'rpfilter_strict_ifaces')
-            if handles:
-                rpf_dict['strict_handles'] = handles
-        if loose_needs_rule:
-            handles = self._get_nft_rule_handles(family, 'raw', 'vyos_rpfilter', 'rpfilter_loose_ifaces')
-            if handles:
-                rpf_dict['loose_handles'] = handles
-
-    def _apply_rpf_nft_config(self, rpf_dict):
         from subprocess import STDOUT
+
+        elems, handles = self._get_rpf_state(family)
+        strict_ifaces = elems.get('rpfilter_strict_ifaces', [])
+        loose_ifaces = elems.get('rpfilter_loose_ifaces', [])
+
+        rpf_dict = {
+            'family': family,
+            'iface': self.ifname,
+            'mode': mode
+        }
+
+        strict_needs_rule = (len(strict_ifaces) == 0 or
+                             (len(strict_ifaces) == 1 and self.ifname in strict_ifaces))
+        loose_needs_rule = (len(loose_ifaces) == 0 or
+                            (len(loose_ifaces) == 1 and self.ifname in loose_ifaces))
+
+        if strict_needs_rule and handles['rpfilter_strict_ifaces']:
+            rpf_dict['strict_handles'] = handles['rpfilter_strict_ifaces']
+        if loose_needs_rule and handles['rpfilter_loose_ifaces']:
+            rpf_dict['loose_handles'] = handles['rpfilter_loose_ifaces']
+
+        if mode == 'strict' and strict_needs_rule:
+            rpf_dict['strict_add'] = True
+        if mode == 'loose' and loose_needs_rule:
+            rpf_dict['loose_add'] = True
+
+        # Disabling an interface listed nowhere, with no orphaned rule to
+        # delete, would not change the ruleset
+        if (mode == 'disable' and all(name in elems for name in self.rpf_sets) and
+                not any(self.ifname in elems[name] for name in self.rpf_sets) and
+                'strict_handles' not in rpf_dict and 'loose_handles' not in rpf_dict):
+            return None
 
         rpf_template = '/run/nftables-source-validation.conf'
         render(rpf_template, 'firewall/nftables-source-validation.j2', rpf_dict)
@@ -989,6 +1020,7 @@ class Interface(Control):
             raising=ConfigError,
             message='Failed to apply source validation nftables config',
         )
+        return None
 
     def set_ipv4_source_validation(self, mode):
         """
@@ -998,31 +1030,7 @@ class Interface(Control):
         >>> from vyos.ifconfig import Interface
         >>> Interface('eth0').set_ipv4_source_validation('strict')
         """
-        # Don't allow for netns yet
-        if 'netns' in self.config:
-            return None
-
-        strict_ifaces, loose_ifaces = self._get_rpf_interface_rules('ip')
-
-        rpf_dict = {
-            'family': 'ip',
-            'iface': self.ifname,
-            'mode': mode
-        }
-
-        strict_needs_rule = (len(strict_ifaces) == 0 or
-                             (len(strict_ifaces) == 1 and self.ifname in strict_ifaces))
-        loose_needs_rule = (len(loose_ifaces) == 0 or
-                            (len(loose_ifaces) == 1 and self.ifname in loose_ifaces))
-
-        self._set_rpf_rule_deletes('ip', rpf_dict, strict_needs_rule, loose_needs_rule)
-
-        if mode == 'strict' and strict_needs_rule:
-            rpf_dict['strict_add'] = True
-        if mode == 'loose' and loose_needs_rule:
-            rpf_dict['loose_add'] = True
-
-        self._apply_rpf_nft_config(rpf_dict)
+        return self._set_source_validation('ip', mode)
 
     def set_ipv6_source_validation(self, mode):
         """
@@ -1032,31 +1040,7 @@ class Interface(Control):
         >>> from vyos.ifconfig import Interface
         >>> Interface('eth0').set_ipv6_source_validation('strict')
         """
-        # Don't allow for netns yet
-        if 'netns' in self.config:
-            return None
-
-        strict_ifaces, loose_ifaces = self._get_rpf_interface_rules('ip6')
-
-        rpf_dict = {
-            'family': 'ip6',
-            'iface': self.ifname,
-            'mode': mode
-        }
-
-        strict_needs_rule = (len(strict_ifaces) == 0 or
-                             (len(strict_ifaces) == 1 and self.ifname in strict_ifaces))
-        loose_needs_rule = (len(loose_ifaces) == 0 or
-                            (len(loose_ifaces) == 1 and self.ifname in loose_ifaces))
-
-        self._set_rpf_rule_deletes('ip6', rpf_dict, strict_needs_rule, loose_needs_rule)
-
-        if mode == 'strict' and strict_needs_rule:
-            rpf_dict['strict_add'] = True
-        if mode == 'loose' and loose_needs_rule:
-            rpf_dict['loose_add'] = True
-
-        self._apply_rpf_nft_config(rpf_dict)
+        return self._set_source_validation('ip6', mode)
 
     def set_ipv6_accept_ra(self, accept_ra):
         """
@@ -1729,8 +1713,11 @@ class Interface(Control):
                 (not is_systemd_service_active(systemd_service, netns=netns))):
                 return self._cmdl(['systemctl', 'restart', systemd_service])
         else:
-            netns = self.config['netns'] if 'netns' in self.config else None
-            stop_systemd_unit(systemd_service, netns=netns)
+            # The unit has ConditionPathExists on its configuration file, which
+            # is only removed below after the client was stopped
+            if os.path.isfile(dhclient_config_file):
+                netns = self.config['netns'] if 'netns' in self.config else None
+                stop_systemd_unit(systemd_service, netns=netns)
 
             # Smoketests occasionally fail if the lease is not removed from the Kernel fast enough:
             # AssertionError: 2 unexpectedly found in {17: [{'addr': '52:54:00:00:00:00',
@@ -1787,9 +1774,11 @@ class Interface(Control):
                 (not is_systemd_service_active(systemd_service, netns=netns))):
                 return self._popen(f'systemctl restart {systemd_service}')
         else:
-            netns = self.config['netns'] if 'netns' in self.config else None
-            stop_systemd_unit(systemd_service, netns=netns)
+            # The override sets ConditionPathExists on the configuration file,
+            # without the override the unit has no interface to run on
             if os.path.isfile(config_file):
+                netns = self.config['netns'] if 'netns' in self.config else None
+                stop_systemd_unit(systemd_service, netns=netns)
                 os.remove(config_file)
             if os.path.isfile(script_file):
                 os.remove(script_file)
