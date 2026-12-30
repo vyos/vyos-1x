@@ -52,6 +52,8 @@ from vyos.vpp import VPPControl
 from vyos.vpp import control_host
 from vyos.vpp import VppNotRunningError
 from vyos.vpp import status as vpp_status
+from vyos.vpp.dependents import apply_running_dependents
+from vyos.vpp.dependents import store_running_dependents
 from vyos.vpp.state_check.interfaces import DesiredInterface
 from vyos.vpp.state_check.interfaces import InterfaceChecker
 from vyos.vpp.state_check.dpdk import DpdkChecker
@@ -312,6 +314,41 @@ def _is_device_allowed(config: dict, iface: str):
         return True
 
     return False
+
+
+# VPP interfaces that do not need other VPP interfaces, unlike bridge and xconnect
+standalone_interfaces = (
+    'vpp_interfaces_bonding',
+    'vpp_interfaces_gre',
+    'vpp_interfaces_ipip',
+    'vpp_interfaces_loopback',
+    'vpp_interfaces_vxlan',
+)
+
+
+def _set_vpp_dependents(conf) -> None:
+    """Set what has to be applied to VPP again after a restart"""
+    for dependency, interface_type in dependency_interface_type_map.items():
+        for iface in conf.list_nodes(['interfaces', 'vpp', interface_type]):
+            set_dependents(dependency, conf, iface)
+
+    # NAT dependency
+    if conf.exists(['vpp', 'nat', 'nat44']):
+        set_dependents('vpp_nat_nat44', conf)
+    if conf.exists(['vpp', 'nat', 'cgnat']):
+        set_dependents('vpp_nat_cgnat', conf)
+
+    # sFlow dependency
+    if conf.exists(['vpp', 'sflow']):
+        set_dependents('vpp_sflow', conf)
+
+    # ACL dependency
+    if conf.exists(['vpp', 'acl']):
+        set_dependents('vpp_acl', conf)
+
+    # IPFIX dependency
+    if conf.exists(['vpp', 'ipfix']):
+        set_dependents('vpp_ipfix', conf)
 
 
 def get_config(config=None):
@@ -603,13 +640,7 @@ def get_config(config=None):
 
     config['interfaces_vpp'] = interfaces_config
 
-    # Dependencies
-    for dependency, interface_type in dependency_interface_type_map.items():
-        if conf.exists(['interfaces', 'vpp', interface_type]):
-            for iface, iface_config in interfaces_config.get(
-                interface_type, {}
-            ).items():
-                set_dependents(dependency, conf, iface)
+    _set_vpp_dependents(conf)
 
     config['ipoe_conf'] = conf.get_config_dict(
         ['service', 'ipoe-server'],
@@ -617,24 +648,6 @@ def get_config(config=None):
         get_first_key=True,
         no_tag_node_value_mangle=True,
     )
-
-    # NAT dependency
-    if conf.exists(['vpp', 'nat', 'nat44']):
-        set_dependents('vpp_nat_nat44', conf)
-    if conf.exists(['vpp', 'nat', 'cgnat']):
-        set_dependents('vpp_nat_cgnat', conf)
-
-    # sFlow dependency
-    if conf.exists(['vpp', 'sflow']):
-        set_dependents('vpp_sflow', conf)
-
-    # ACL dependency
-    if conf.exists(['vpp', 'acl']):
-        set_dependents('vpp_acl', conf)
-
-    # IPFIX dependency
-    if conf.exists(['vpp', 'ipfix']):
-        set_dependents('vpp_ipfix', conf)
 
     # PPPoE dependency
     added_pppoe_ifaces = [
@@ -957,6 +970,36 @@ def _reapply_ethernet(config) -> None:
             vpp_log.warning(f'Cannot apply interfaces ethernet {iface} again: {e}')
 
 
+def _reapply_dependents(config) -> None:
+    """Apply everything to VPP again after a restart
+
+    VPP is empty now. What changes later in this commit is skipped by
+    call_dependents(), so its running version is applied here: other features
+    may need it, and it must stay in VPP if the change is refused.
+    """
+    conf = config['conf']
+    # Copy the list: store_running_dependents() clears it
+    dependents = list(conf.dependency_list)
+    ethernet = [d for d in dependents if d.__name__.startswith('interfaces_ethernet')]
+    store_running_dependents(config, conf, _set_vpp_dependents)
+    # Pending: changes later in this commit
+    pending = config['pending_dependents']
+    interfaces = [d for d in pending if d.__name__.startswith(standalone_interfaces)]
+    config['pending_dependents'] = [d for d in pending if d not in interfaces]
+
+    def running_interfaces():
+        apply_running_dependents({'pending_dependents': interfaces})
+
+    # 1. ethernet: tunnels need its addresses
+    # 2. running version of pending bonds, tunnels and loopbacks: NAT etc. need them
+    # 3. everything that does not change in this commit
+    conf.dependency_list.extend(ethernet + [running_interfaces])
+    conf.dependency_list.extend(d for d in dependents if d not in ethernet)
+    call_dependents()
+    # 4. running version of pending NAT, ACL, bridges etc.: they need all interfaces
+    apply_running_dependents(config)
+
+
 def _roll_back(config, reason: str) -> None:
     """Record a failed apply or removal, stop VPP, return its NICs to the
     kernel and have the failure handler apply the previous VPP configuration
@@ -1255,7 +1298,12 @@ def apply(config):
     # reinitialize interfaces, but not during the first boot
     try:
         if boot_configuration_complete():
-            call_dependents()
+            if configured:
+                # VPP was restarted and is empty: put everything back
+                _reapply_dependents(config)
+            else:
+                # VPP was removed: configure its ethernet interfaces in the kernel
+                call_dependents()
     # Not only ConfigError: a dependent can fail with any exception
     except Exception as e:  # pylint: disable=broad-exception-caught
         # The commit fails, so VPP must not keep its settings. The dependents

@@ -36,11 +36,14 @@ def unchanged_config(conf) -> Config:
 
 def store_running_dependents(config: dict, conf, set_running) -> None:
     """Store the dependents set by set_running() for the running configuration"""
-    running_conf = unchanged_config(conf)
-    set_running(running_conf)
-    # One that already ran in this commit keeps its change.
-    # Not PPPoE: it restarts only if it sees the interface change
     called = getattr(conf, 'scripts_called', [])
+    running_conf = unchanged_config(conf)
+    # Do not run again what already ran in this commit, also not as a dependent
+    # of a dependent: an ACL deleted in this commit would return to VPP.
+    # run_conditionally() skips the scripts in commit_scripts
+    running_conf.commit_scripts = list(called)
+    set_running(running_conf)
+    # Not PPPoE: it restarts only if it sees the interface change
     config['running_dependents'] = [
         d
         for d in running_conf.dependency_list
