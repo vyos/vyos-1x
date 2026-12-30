@@ -17,6 +17,7 @@
 import struct
 import unittest
 
+from collections import namedtuple
 from pathlib import Path
 from shutil import rmtree
 from tempfile import TemporaryDirectory
@@ -202,6 +203,29 @@ class TestBootEntry(unittest.TestCase):
             self.assertFalse(efi.boot_entry_missing())
 
 
+class TestEspMountedAtBoot(unittest.TestCase):
+    """The ESP is already mounted read-only by vyos-mount-esp"""
+
+    def setUp(self):
+        mount = namedtuple('mount', 'device mountpoint opts')
+        patcher = patch.object(efi, 'disk_partitions', return_value=[
+            mount('/dev/sda2', '/boot/efi', 'ro,nosuid,nodev,noexec')])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_read_only_check_does_not_remount(self):
+        with patch.object(efi, 'cmdl') as cmdl:
+            with efi.esp_mounted('/dev/sda2', writable=False) as mountpoint:
+                self.assertEqual(mountpoint, '/boot/efi')
+        cmdl.assert_not_called()
+
+    def test_writable_restores_read_only(self):
+        with patch.object(efi, 'cmdl') as cmdl:
+            with efi.esp_mounted('/dev/sda2') as mountpoint:
+                cmdl.assert_called_once_with(['mount', '-o', 'remount,rw', mountpoint])
+        cmdl.assert_called_with(['mount', '-o', 'remount,ro', mountpoint])
+
+
 class TestEspMounted(unittest.TestCase):
     """Fallback path: the ESP is not mounted yet"""
 
@@ -217,6 +241,12 @@ class TestEspMounted(unittest.TestCase):
                 raise OSError(1, f'{fail} failed')
             return ''
         return cmdl
+
+    def test_read_only_mount(self):
+        with patch.object(efi, 'cmdl', side_effect=self.fake_cmdl()) as cmdl:
+            with efi.esp_mounted('/dev/sda2', writable=False) as mountpoint:
+                pass
+        cmdl.assert_any_call(['mount', '-o', 'ro', '/dev/sda2', mountpoint])
 
     def test_unmounted_and_removed(self):
         with patch.object(efi, 'cmdl', side_effect=self.fake_cmdl()) as cmdl:

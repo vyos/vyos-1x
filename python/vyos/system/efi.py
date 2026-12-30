@@ -214,6 +214,7 @@ def image_chroot(rootfs: str, boot_dir: str):
             cmdl(['mount', '--make-rslave', f'{rootfs}/{fs}'])
         mount(f'{rootfs}/tmp', '-t', 'tmpfs', 'tmpfs')
         mount(f'{rootfs}/boot', '--bind', boot_dir)
+        cmdl(['mount', '--make-rslave', f'{rootfs}/boot'])
         yield rootfs
     finally:
         errors = []
@@ -227,26 +228,38 @@ def image_chroot(rootfs: str, boot_dir: str):
 
 
 @contextmanager
-def esp_mounted(partition: str):
-    """Mount an ESP writable, reusing the read-only mount made during boot"""
+def esp_writable(mountpoint: str):
+    """Remount a mounted ESP read-write, restoring read-only afterwards"""
+    read_only = any(m.mountpoint == mountpoint and 'ro' in m.opts.split(',')
+                    for m in disk_partitions(all=True))
+    if read_only:
+        cmdl(['mount', '-o', 'remount,rw', mountpoint])
+    try:
+        yield
+    finally:
+        if read_only:
+            cmdl(['mount', '-o', 'remount,ro', mountpoint])
+
+
+@contextmanager
+def esp_mounted(partition: str, writable: bool = True):
+    """Mount an ESP, reusing the read-only mount made during boot"""
     for mounted in disk_partitions(all=True):
         if mounted.device != partition:
             continue
-        read_only = 'ro' in mounted.opts.split(',')
-        if read_only:
-            cmdl(['mount', '-o', 'remount,rw', mounted.mountpoint])
-        try:
+        if writable:
+            with esp_writable(mounted.mountpoint):
+                yield mounted.mountpoint
+        else:
             yield mounted.mountpoint
-        finally:
-            if read_only:
-                cmdl(['mount', '-o', 'remount,ro', mounted.mountpoint])
         return
 
     # Not TemporaryDirectory: its cleanup would delete the ESP content when
     # the unmount fails. rmdir() only removes the directory once it is empty.
     mountpoint = mkdtemp(prefix='vyos-esp-')
     try:
-        cmdl(['mount', partition, mountpoint])
+        cmdl(['mount'] + ([] if writable else ['-o', 'ro']) +
+             [partition, mountpoint])
     except OSError:
         rmdir(mountpoint)
         raise
@@ -255,3 +268,108 @@ def esp_mounted(partition: str):
     finally:
         cmdl(['umount', mountpoint])
         rmdir(mountpoint)
+
+
+def _update_esp(esp: str, chroot: str, repair_entry: bool) -> EspResult:
+    """Run grub-install of the image in chroot against an outdated ESP"""
+    from vyos.system import disk
+    from vyos.system import grub
+
+    # writable only for grub-install, the check runs on every boot
+    with esp_mounted(esp, writable=False) as esp_dir:
+        result = check_esp(esp_dir, chroot)
+        # grub-install also writes the boot entry
+        if repair_entry and result == EspResult.CURRENT and boot_entry_missing():
+            result = EspResult.OUTDATED
+        if result != EspResult.OUTDATED:
+            return result
+
+        with esp_writable(esp_dir):
+            # bound after the remount, a bind inherits read-only
+            efi_dir = f'{chroot}/boot/efi'
+            cmdl(['mount', '--bind', esp_dir, efi_dir])
+            try:
+                grub.install(disk.partition_parent(esp), '/boot/', '/boot/efi',
+                             chroot=chroot)
+            finally:
+                cmdl(['umount', efi_dir])
+    return EspResult.UPDATED
+
+
+def update_bootloader(squashfs: str, root_dir: str, at_boot: bool = False) -> None:
+    """Install the boot loader of an image on all ESPs of a UEFI system
+
+    The ESP is shared by all images. Without this, shim and GRUB stay at
+    whatever "install image" wrote, missing fixes and SBAT updates. The
+    image's grub-install writes the same layout as "install image" does.
+    BIOS boots are skipped: switching to UEFI is not supported.
+
+    at_boot: refresh from the running image. Reports only changes and
+    failures. A missing boot entry alone does not cause a reinstall:
+    firmware that does not keep its variables would get one on every boot.
+    An outdated ESP is reinstalled, which also rewrites the entry.
+    """
+    from vyos.base import Warning
+    from vyos.system import disk
+    from vyos.utils.boot import is_uefi_system
+
+    if not is_supported_arch():
+        if not at_boot:
+            Warning(MSG_WARN_ARCH_UNSUPPORTED.format(platform.machine()))
+        return
+    if not is_uefi_system():
+        return
+
+    if not at_boot:
+        print('Updating EFI boot loader')
+    try:
+        esps = disk.find_esp()
+    except (OSError, ValueError) as e:
+        Warning(f'Could not find the EFI System Partitions: {e}\n'
+                'EFI boot loader was not updated.')
+        return
+    if not esps:
+        Warning('No EFI System Partition found. EFI boot loader was not updated.')
+        return
+
+    # Not below the installer's working directory: its cleanup would
+    # rmtree() through chroot binds left behind by a failed update.
+    rootfs = mkdtemp(prefix='vyos-rootfs-')
+    if not disk.partition_mount(squashfs, rootfs, 'squashfs'):
+        rmdir(rootfs)
+        Warning(f'Could not mount {squashfs}. EFI boot loader was not updated.')
+        return
+    try:
+        missing = missing_signed_binaries(rootfs)
+        if missing:
+            Warning(f'The image lacks {", ".join(missing)}. '
+                    'EFI boot loader was not updated.')
+            return
+
+        Path(f'{root_dir}/boot/efi').mkdir(exist_ok=True)
+        with image_chroot(rootfs, f'{root_dir}/boot') as chroot:
+            for esp in esps:
+                try:
+                    result = _update_esp(esp, chroot, repair_entry=not at_boot)
+                except Exception as e:
+                    Warning(f'EFI boot loader update on {esp} failed: {e}\n'
+                            'Shim and GRUB on it may be outdated or '
+                            'inconsistent. Check before rebooting.')
+                    continue
+                if at_boot:
+                    if result == EspResult.UPDATED:
+                        print(f'EFI boot loader on {esp} updated')
+                    continue
+                print(f'{esp}: {result.value}')
+                if result == EspResult.NO_LOADER:
+                    Warning(f'{esp} holds no VyOS boot loader, it was not updated.')
+    except Exception as e:
+        Warning(f'EFI boot loader update failed: {e}\n'
+                'Shim and GRUB on the EFI system partition may be outdated '
+                'or inconsistent. Check before rebooting.')
+    finally:
+        disk.partition_umount(path=rootfs)
+        try:
+            rmdir(rootfs)
+        except OSError as e:
+            Warning(f'Could not remove {rootfs}: {e}')
