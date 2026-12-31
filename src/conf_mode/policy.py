@@ -252,6 +252,23 @@ def verify(config_dict):
                 if tmp and tmp not in policy.get('prefix_list6', []):
                     raise ConfigError(f'prefix-list6 {tmp} does not exist!')
 
+                # Specified as-path-list, access-list and prefix-list must exist.
+                # FRR treats a missing list as "no match", so a deny rule would
+                # silently stop matching (T9918)
+                for match_path, list_type in [
+                    ('match.as_path', 'as_path_list'),
+                    ('match.ip.address.access_list', 'access_list'),
+                    ('match.ip.nexthop.access_list', 'access_list'),
+                    ('match.ip.nexthop.prefix_list', 'prefix_list'),
+                    ('match.ip.route_source.access_list', 'access_list'),
+                    ('match.ip.route_source.prefix_list', 'prefix_list'),
+                    ('match.ipv6.address.access_list', 'access_list6'),
+                ]:
+                    tmp = dict_search(match_path, rule_config)
+                    if tmp and tmp not in policy.get(list_type, []):
+                        list_hr = list_type.replace('_', '-')
+                        raise ConfigError(f'{list_hr} {tmp} does not exist!')
+
                 # Specified access_list6 in nexthop must exist
                 tmp = dict_search('match.ipv6.nexthop.access_list',
                                   rule_config)
