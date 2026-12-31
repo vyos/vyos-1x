@@ -1116,9 +1116,9 @@ class BasicInterfaceTest:
             for vif, index in ifindex.items():
                 self.assertEqual(get_interface_config(vif)['ifindex'], index)
 
-            # the mappings are set when the VLAN is created, so a mapping that
-            # is removed, added or changed in one direction while the other one
-            # stays has to reach the kernel as well
+            # a mapping that is removed, added or changed in one direction while
+            # the other one stays has to reach the kernel as well - in place,
+            # without creating the VLAN interface again
             def kernel_qos(vif, key):
                 listed = dict_search(
                     f'linkinfo.info_data.{key}', get_interface_config(vif)
@@ -1158,6 +1158,9 @@ class BasicInterfaceTest:
                             )
                             self.assertEqual(
                                 kernel_qos(vif, 'egress_qos'), egress or set()
+                            )
+                            self.assertEqual(
+                                get_interface_config(vif)['ifindex'], ifindex[vif]
                             )
 
         def test_vif_8021q_lower_up_down(self):
