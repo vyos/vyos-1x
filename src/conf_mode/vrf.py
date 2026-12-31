@@ -146,6 +146,14 @@ def vrf_interfaces(c, match):
     c.set_level(old_level)
     return matched
 
+
+def vrf_openvpn_bind(c, match):
+    tmp = c.get_config_dict(
+        ['interfaces', 'openvpn'], key_mangling=('-', '_'), get_first_key=True
+    )
+    return [name for name, config in tmp.items() if config.get('bind_vrf') == match]
+
+
 def vrf_routing(c, match):
     matched = []
     old_level = c.get_level()
@@ -189,6 +197,9 @@ def get_config(config=None):
         # get VRF bound routing instances
         routes = vrf_routing(conf, name)
         if routes: vrf['vrf_remove'][name]['route'] = routes
+        openvpn = vrf_openvpn_bind(conf, name)
+        if openvpn:
+            vrf['vrf_remove'][name]['openvpn'] = openvpn
         # get VRF bound policy routes
         if 'policy' in vrf:
             for key, _ in dict_search_recursive(vrf['policy'], 'vrf'):
@@ -211,6 +222,9 @@ def verify(vrf):
                 raise ConfigError(f'{err} it still has member interfaces!')
             if 'route' in config:
                 raise ConfigError(f'{err} it still has static routes installed!')
+            if 'openvpn' in config:
+                tmp = ', '.join(config['openvpn'])
+                raise ConfigError(f'{err} it is still the bind-vrf of {tmp}!')
             if 'policy' in config:
                 raise ConfigError(f'{err} it still has policy routes!')
 
