@@ -965,5 +965,39 @@ class TunnelInterfaceTest(BasicInterfaceTest.TestCase):
             self.cli_delete(base)
             self.cli_commit()
 
+    def test_mgre_changed_in_place(self):
+        # Re-creating the mGRE tunnel of a DMVPN hub flushes its NHRP cache,
+        # a change which keeps the tunnel multipoint is applied in place
+        interface = 'tun1110'
+        base = self._base_path + [interface]
+        self.cli_set(base + ['encapsulation', 'gre'])
+        self.cli_set(base + ['source-address', self.local_v4])
+        self.cli_commit()
+        ifindex = get_interface_config(interface)['ifindex']
+
+        for path in [
+            ['description', 'mGRE'],
+            ['mtu', '1400'],
+            ['source-interface', source_if],
+            ['parameters', 'ip', 'ttl', '32'],
+        ]:
+            self.cli_set(base + path)
+            self.cli_commit()
+            tmp = get_interface_config(interface)
+            self.assertEqual(ifindex, tmp['ifindex'])
+            self.assertEqual('any', tmp['linkinfo']['info_data']['remote'])
+
+        self.assertEqual(1400, tmp['mtu'])
+        self.assertEqual(source_if, tmp['linkinfo']['info_data']['link'])
+        self.assertEqual(32, tmp['linkinfo']['info_data']['ttl'])
+
+        self.cli_set(base + ['remote', remote_ip4])
+        self.cli_commit()
+        tmp = get_interface_config(interface)['linkinfo']['info_data']
+        self.assertEqual(remote_ip4, tmp['remote'])
+
+        self.cli_delete(base)
+        self.cli_commit()
+
 if __name__ == '__main__':
     unittest.main(verbosity=2, failfast=VyOSUnitTestSHIM.TestCase.debug_on())

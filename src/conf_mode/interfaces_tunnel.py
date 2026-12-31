@@ -357,8 +357,14 @@ def apply(tunnel):
         encap = dict_search('linkinfo.info_kind', tmp)
         remote = dict_search('linkinfo.info_data.remote', tmp)
 
+    # The Kernel refuses to add a remote to a tunnel in place (mGRE -> GRE).
+    # Change a tunnel without remote in place otherwise, re-creating it would
+    # flush the NHRP cache of a DMVPN hub.
+    remote_added = (remote == 'any' and 'remote' in tunnel and
+                    not ipaddress.ip_address(tunnel['remote']).is_unspecified)
+
     if ('deleted' in tunnel or 'encapsulation_changed' in tunnel or encap in
-        ['gretap', 'ip6gretap', 'erspan', 'ip6erspan'] or remote in ['any'] or
+        ['gretap', 'ip6gretap', 'erspan', 'ip6erspan'] or remote_added or
         'key_changed' in tunnel or 'endpoint_removed' in tunnel):
         if interface_exists(interface):
             tmp = Interface(interface)
