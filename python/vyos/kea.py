@@ -205,6 +205,9 @@ def kea_parse_subnet(subnet, config):
         'user-context': {'enable-ping-check': False},
     }
 
+    if 'allocator' in config:
+        out['allocator'] = config['allocator']
+
     if 'option' in config:
         out['option-data'] = kea_parse_options(config['option'])
 

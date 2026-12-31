@@ -1,4 +1,5 @@
 <!-- include start from dhcp/dhcp-server-common-config.xml.i -->
+#include <include/dhcp/allocator.xml.i>
 <tagNode name="client-class">
   <properties>
     <help>Client class name</help>
@@ -325,6 +326,7 @@
         #include <include/dhcp/ddns-settings.xml.i>
       </children>
     </node>
+    #include <include/dhcp/allocator.xml.i>
     <leafNode name="authoritative">
       <properties>
         <help>Option to make DHCP server authoritative for this physical network</help>
@@ -348,6 +350,7 @@
         <constraintErrorMessage>Invalid IPv4 subnet definition</constraintErrorMessage>
       </properties>
       <children>
+        #include <include/dhcp/allocator.xml.i>
         #include <include/dhcp/option-v4.xml.i>
         #include <include/dhcp/ping-check.xml.i>
         #include <include/generic-description.xml.i>
