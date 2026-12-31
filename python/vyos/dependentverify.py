@@ -49,16 +49,24 @@ def dependent_value_paths_of_kind(
     kind: str,
     reference_tree: ReferenceTree,
     session_tree: ConfigTree,
+    *,
+    value_exclusions: dict[tuple[str, ...], list[str]] | None = None,
 ):
     dependent_data = reference_tree.get_rdeps_of_kind_data(kind)
+    value_exclusions = value_exclusions or {}
 
     dependent_value_paths = {}
-    for p, a in dependent_data:
-        path_vals = subtree_values_of_path(session_tree, p, reference_tree)
-        path_vals = [t for t in path_vals if t != ([], [])]
-        if path_vals:
-            lst = dependent_value_paths.setdefault(a, [])
-            lst.extend(path_vals)
+    for reference_path, alert in dependent_data:
+        excluded = value_exclusions.get(tuple(reference_path), ())
+        path_values = subtree_values_of_path(
+            session_tree, reference_path, reference_tree
+        )
+        for values, path in path_values:
+            if (values, path) == ([], []):
+                continue
+            if excluded:
+                values = [value for value in values if value not in excluded]
+            dependent_value_paths.setdefault(alert, []).append((values, path))
 
     return dependent_value_paths
 

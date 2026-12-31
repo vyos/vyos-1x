@@ -14,6 +14,7 @@
       <regex>(default)</regex>
       <validator name="vrf-name"/>
     </constraint>
+    <dependency kind="vrf" alert="error"/>
   </properties>
 </leafNode>
 <!-- include end -->

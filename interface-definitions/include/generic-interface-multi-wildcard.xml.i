@@ -13,6 +13,7 @@
       #include <include/constraint/interface-name-with-wildcard.xml.i>
     </constraint>
     <multi/>
+    <dependency kind="interface" alert="error"/>
   </properties>
 </leafNode>
 <!-- include end -->

@@ -2,6 +2,7 @@
 <leafNode name="name">
   <properties>
     <help>Match interface</help>
+    <dependency kind="interface" alert="error"/>
     <completionHelp>
       <script>${vyos_completion_dir}/list_interfaces</script>
       <path>vrf name</path>

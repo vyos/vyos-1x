@@ -22,6 +22,7 @@ from json import loads
 from jmespath import search
 
 from base_vyostest_shim import VyOSUnitTestSHIM
+from base_vyostest_shim import wrapped_error_regex
 
 from vyos.configsession import ConfigSessionError
 from vyos.ifconfig import Interface
@@ -429,6 +430,179 @@ class VRFTest(VyOSUnitTestSHIM.TestCase):
             self.cli_delete(['interfaces', 'dummy', interface])
             self.cli_delete(base_path + ['name', vrf])
             self.cli_commit()
+
+    def test_delete_vrf_refused_while_referenced(self):
+        vrf = 'refd'
+        leak = 'refd_leak'
+        dummy = 'dum7000'
+        self._cleanup_paths.extend(
+            [
+                ['interfaces', 'dummy', dummy],
+                ['service', 'ntp', 'vrf'],
+                ['policy', 'route', 'refd_route'],
+                ['protocols', 'static', 'route', '10.70.0.0/24'],
+            ]
+        )
+
+        self.cli_set(base_path + ['name', vrf, 'table', '7000'])
+        self.cli_set(base_path + ['name', leak, 'table', '7001'])
+        self.cli_set(
+            ['policy', 'route', 'refd_route', 'rule', '10', 'action', 'accept']
+        )
+
+        # Leaves with an error-level dependency on kind "vrf"
+        references = [
+            ['interfaces', 'dummy', dummy, 'vrf'],
+            ['service', 'ntp', 'vrf'],
+            ['policy', 'route', 'refd_route', 'rule', '10', 'set', 'vrf'],
+            ['protocols', 'static', 'route', '10.70.0.0/24', 'interface', dummy, 'vrf'],
+            base_path
+            + [
+                'name',
+                leak,
+                'protocols',
+                'static',
+                'route',
+                '10.71.0.0/24',
+                'next-hop',
+                '192.0.2.1',
+                'vrf',
+            ],
+        ]
+        for path in references:
+            self.cli_set(path + [vrf])
+        self.cli_commit()
+
+        self.cli_delete(base_path + ['name', vrf])
+        with self.assertRaises(ConfigSessionError) as err:
+            self.cli_commit()
+        for path in references:
+            command = ' '.join(path)
+            with self.subTest(reference=command):
+                self.assertRegex(
+                    str(err.exception),
+                    wrapped_error_regex(
+                        f'"vrf name {vrf}" is required by: "{command}"'
+                    ),
+                )
+
+        # The VRF delete is still pending - dropping the references in the
+        # same commit lets it through
+        for path in references:
+            self.cli_delete(path)
+        self.cli_commit()
+        self.assertFalse(interface_exists(vrf))
+
+    def test_delete_vrf_warns_on_route_map_reference(self):
+        vrf = 'refd'
+        route_map = ['policy', 'route-map', 'refd_source']
+        reference = route_map + ['rule', '10', 'match', 'source-vrf']
+        self._cleanup_paths.append(route_map)
+
+        self.cli_set(base_path + ['name', vrf, 'table', '7000'])
+        self.cli_set(route_map + ['rule', '10', 'action', 'permit'])
+        self.cli_set(reference + [vrf])
+        self.cli_commit()
+
+        # source-vrf carries a warning-level dependency only
+        self.cli_delete(base_path + ['name', vrf])
+        output = self.cli_commit()
+        command = ' '.join(reference)
+        self.assertRegex(
+            output,
+            wrapped_error_regex(f'"vrf name {vrf}" is referenced by: "{command}"'),
+        )
+        self.assertFalse(interface_exists(vrf))
+
+    def test_delete_vrf_refused_for_interface_matches(self):
+        vrf = 'refd'
+        firewall = ['firewall', 'ipv4', 'forward', 'filter', 'rule', '7000']
+        source_nat = ['nat', 'source', 'rule', '7000']
+        static_nat = ['nat', 'static', 'rule', '7000']
+        nat66 = ['nat66', 'source', 'rule', '7000']
+        cleanup_paths = [['nat'], ['nat66'], firewall]
+        self._cleanup_paths.extend(cleanup_paths)
+
+        self.cli_set(base_path + ['name', vrf, 'table', '7000'])
+        self.cli_set(firewall + ['action', 'accept'])
+        self.cli_set(source_nat + ['translation', 'address', 'masquerade'])
+        self.cli_set(static_nat + ['destination', 'address', '203.0.113.5'])
+        self.cli_set(static_nat + ['translation', 'address', '192.0.2.5'])
+        self.cli_set(nat66 + ['translation', 'address', 'masquerade'])
+        references = [
+            firewall + ['inbound-interface', 'name'],
+            source_nat + ['outbound-interface', 'name'],
+            static_nat + ['inbound-interface'],
+            nat66 + ['outbound-interface', 'name'],
+        ]
+        for path in references:
+            self.cli_set(path + [vrf])
+        self.cli_commit()
+
+        self.cli_delete(base_path + ['name', vrf])
+        with self.assertRaises(ConfigSessionError) as err:
+            self.cli_commit()
+        for path in references:
+            with self.subTest(reference=path):
+                self.assertRegex(
+                    str(err.exception),
+                    wrapped_error_regex(
+                        f'"vrf name {vrf}" is required by: "{" ".join(path)}"'
+                    ),
+                )
+
+        for path in cleanup_paths:
+            self.cli_delete(path)
+        self.cli_commit()
+        self.assertFalse(interface_exists(vrf))
+
+    def test_delete_vrf_with_static_nat_any(self):
+        vrf = 'any'
+        static_nat = ['nat', 'static', 'rule', '7000']
+        self._cleanup_paths.append(['nat'])
+
+        self.cli_set(base_path + ['name', vrf, 'table', '7000'])
+        self.cli_set(static_nat + ['destination', 'address', '203.0.113.5'])
+        self.cli_set(static_nat + ['translation', 'address', '192.0.2.5'])
+        self.cli_set(static_nat + ['inbound-interface', 'any'])
+        self.cli_commit()
+
+        self.cli_delete(base_path + ['name', vrf])
+        self.cli_commit()
+        self.assertFalse(interface_exists(vrf))
+
+    def test_delete_vrf_refused_for_zone_and_policy_interfaces(self):
+        vrf = 'refd'
+        zone = ['firewall', 'zone', 'refd_zone']
+        policies = [['policy', family, 'refd_policy'] for family in ('route', 'route6')]
+        self._cleanup_paths.extend([zone, *policies])
+
+        self.cli_set(base_path + ['name', vrf, 'table', '7000'])
+        self.cli_commit()
+
+        self.cli_set(zone + ['default-action', 'drop'])
+        self.cli_set(zone + ['member', 'interface', 'dum*'])
+        references = [zone + ['member', 'interface']]
+        references.extend(policy + ['interface'] for policy in policies)
+        for path in references:
+            self.cli_set(path + [vrf])
+        self.cli_commit()
+
+        self.cli_delete(base_path + ['name', vrf])
+        with self.assertRaises(ConfigSessionError) as err:
+            self.cli_commit()
+        for path in references:
+            with self.subTest(reference=path):
+                self.assertRegex(
+                    str(err.exception),
+                    wrapped_error_regex(
+                        f'"vrf name {vrf}" is required by: "{" ".join(path)}"'
+                    ),
+                )
+            self.cli_delete(path + [vrf])
+
+        self.cli_commit()
+        self.assertFalse(interface_exists(vrf))
 
     def test_vrf_disable_forwarding(self):
         table = '2000'
