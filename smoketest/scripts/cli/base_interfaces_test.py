@@ -1116,9 +1116,9 @@ class BasicInterfaceTest:
             for vif, index in ifindex.items():
                 self.assertEqual(get_interface_config(vif)['ifindex'], index)
 
-            # the mappings are set when the VLAN is created, so a mapping that
-            # is removed, added or changed in one direction while the other one
-            # stays has to reach the kernel as well
+            # a mapping that is removed, added or changed in one direction while
+            # the other one stays has to reach the kernel, on the same interface
+            # (same ifindex), as interfaces that use the VLAN as source depend on it
             def kernel_qos(vif, key):
                 listed = dict_search(
                     f'linkinfo.info_data.{key}', get_interface_config(vif)
@@ -1154,11 +1154,39 @@ class BasicInterfaceTest:
                         vif = f'{interface}.{vlan}'
                         with self.subTest(step=step, vif=vif):
                             self.assertEqual(
+                                get_interface_config(vif)['ifindex'], ifindex[vif]
+                            )
+                            self.assertEqual(
                                 kernel_qos(vif, 'ingress_qos'), ingress or set()
                             )
                             self.assertEqual(
                                 kernel_qos(vif, 'egress_qos'), egress or set()
                             )
+
+            # a number above 32 bits is not valid, iproute2 rejects it: the commit
+            # is refused and the mapping in the kernel does not change
+            for interface in self._interfaces:
+                for vlan in self._vlan_range:
+                    base = self._base_path + [interface, 'vif', vlan]
+                    self.cli_set(base + ['egress-qos', '2:3'])
+            self.cli_commit()
+
+            for interface in self._interfaces:
+                for vlan in self._vlan_range:
+                    base = self._base_path + [interface, 'vif', vlan]
+                    self.cli_set(base + ['egress-qos', '2:4 3:100000000000'])
+            with self.assertRaises(ConfigSessionError):
+                self.cli_commit()
+            self.cli_discard()
+
+            for interface in self._interfaces:
+                for vlan in self._vlan_range:
+                    vif = f'{interface}.{vlan}'
+                    with self.subTest(vif=vif, case='oversized'):
+                        self.assertEqual(
+                            get_interface_config(vif)['ifindex'], ifindex[vif]
+                        )
+                        self.assertEqual(kernel_qos(vif, 'egress_qos'), {(2, 3)})
 
         def test_vif_8021q_lower_up_down(self):
             # Testcase for https://vyos.dev/T3349

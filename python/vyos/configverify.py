@@ -396,11 +396,54 @@ def verify_dhcpv6(config):
                 raise ConfigError('Site-Level Aggregation Identifier (SLA-ID) '
                                   'must be unique per prefix-delegation!')
 
+def verify_vlan_qos(vlan):
+    """
+    Common helper function to verify the QoS mappings of a VLAN interface, the
+    numbers are read like iproute2 does (a leading zero means octal) and have to
+    fit into 32 bits, as iproute2 rejects a mapping with a larger number
+    """
+    for qos in ['ingress_qos', 'egress_qos']:
+        name = qos.replace('_', '-')
+        for item in vlan.get(qos, '').split():
+            pair = item.split(':')
+            try:
+                if len(pair) != 2 or not all(n.isascii() and n.isdigit() for n in pair):
+                    raise ValueError
+                # a leading zero means octal, '08' is not a number
+                numbers = [
+                    int(n, 8 if len(n) > 1 and n[0] == '0' else 10) for n in pair
+                ]
+            except ValueError:
+                raise ConfigError(
+                    f'Invalid {name} mapping "{item}", use the format "from:to"!'
+                )
+            if max(numbers) > 0xFFFFFFFF:
+                raise ConfigError(
+                    f'Invalid {name} mapping "{item}", a number must not be '
+                    f'larger than 4294967295!'
+                )
+
+
+def verify_vlan_qos_config(config):
+    """
+    Verify the QoS mappings of all VLAN interfaces (vif, vif-s, vif-c) of an
+    interface, for interface types that do not use verify_vlan_config()
+    """
+    for vlan in config.get('vif', {}).values():
+        verify_vlan_qos(vlan)
+    for s_vlan in config.get('vif_s', {}).values():
+        verify_vlan_qos(s_vlan)
+        for c_vlan in s_vlan.get('vif_c', {}).values():
+            verify_vlan_qos(c_vlan)
+
+
 def verify_vlan_config(config):
     """
     Common helper function used by interface implementations to perform
     recurring validation of interface VLANs
     """
+
+    verify_vlan_qos_config(config)
 
     # VLAN and Q-in-Q IDs are not allowed to overlap
     if 'vif' in config and 'vif_s' in config:
