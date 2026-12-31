@@ -220,6 +220,105 @@ class TunnelInterfaceTest(BasicInterfaceTest.TestCase):
         conf = get_interface_config(interface)
         self.assertEqual(new_remote,    conf['linkinfo']['info_data']['remote'])
 
+    def test_ipv6_parameters_change(self):
+        # A change of "parameters ipv6" must reach an existing tunnel
+        interface = 'tun1050'
+        for encapsulation in ['ipip6', 'ip6ip6', 'ip6gre']:
+            self.cli_set(self._base_path + [interface, 'encapsulation', encapsulation])
+            self.cli_set(self._base_path + [interface, 'source-address', self.local_v6])
+            self.cli_set(self._base_path + [interface, 'remote', remote_ip6])
+            self.cli_commit()
+
+            ipv6_path = self._base_path + [interface, 'parameters', 'ipv6']
+            self.cli_set(ipv6_path + ['hoplimit', '32'])
+            self.cli_set(ipv6_path + ['encaplimit', 'none'])
+            self.cli_commit()
+
+            info_data = get_interface_config(interface)['linkinfo']['info_data']
+            self.assertEqual(32, info_data['ttl'])
+            self.assertIn('ip6_tnl_f_ign_encap_limit', info_data)
+            self.assertTrue(info_data['ip6_tnl_f_ign_encap_limit'])
+
+            # back to the default values
+            self.cli_delete(ipv6_path)
+            self.cli_commit()
+
+            info_data = get_interface_config(interface)['linkinfo']['info_data']
+            self.assertEqual(64, info_data['ttl'])
+            self.assertEqual(4, info_data['encap_limit'])
+
+            self.cli_delete(self._base_path + [interface])
+            self.cli_commit()
+
+    def test_tunnel_option_deleted(self):
+        # iproute2 keeps an option it is not handed when it changes a tunnel,
+        # a deleted option without a default value must be gone nevertheless
+        interface = 'tun1060'
+        base = self._base_path + [interface]
+        for encapsulation, parameter, delete in [
+            # disabled PMTU discovery requires a TTL of 0, delete both or keep it
+            ('gre', ['ip', 'no-pmtu-discovery'], ['parameters']),
+            ('gre', ['ip', 'no-pmtu-discovery'], ['parameters', 'ip', 'no-pmtu-discovery']),
+            ('ipip6', ['ipv6', 'flowlabel', '0x1234'], ['parameters']),
+            ('ipip6', ['ipv6', 'flowlabel', 'inherit'], ['parameters']),
+            ('ip6gre', ['ipv6', 'flowlabel', '0x1234'], ['parameters']),
+            ('ip6gre', ['ipv6', 'flowlabel', 'inherit'], ['parameters']),
+        ]:
+            local, remote = self.local_v6, remote_ip6
+            if encapsulation == 'gre':
+                local, remote = self.local_v4, remote_ip4
+            self.cli_set(base + ['encapsulation', encapsulation])
+            self.cli_set(base + ['source-address', local])
+            self.cli_set(base + ['source-interface', source_if])
+            self.cli_set(base + ['remote', remote])
+            self.cli_set(base + ['parameters'] + parameter)
+            if encapsulation == 'gre':
+                self.cli_set(base + ['parameters', 'ip', 'ttl', '0'])
+            self.cli_commit()
+
+            tmp = get_interface_config(interface)
+            ifindex = tmp['ifindex']
+            info_data = tmp['linkinfo']['info_data']
+            self.assertEqual(source_if, info_data['link'])
+            if encapsulation == 'gre':
+                self.assertFalse(info_data['pmtudisc'])
+            elif 'inherit' in parameter:
+                self.assertIn('ip6_tnl_f_use_orig_flowlabel', info_data)
+                self.assertTrue(info_data['ip6_tnl_f_use_orig_flowlabel'])
+            else:
+                self.assertEqual('0x01234', info_data['flowlabel'])
+
+            self.cli_delete(base + delete)
+            self.cli_commit()
+
+            # changed in place, re-creating the tunnel would drop its QoS policy
+            tmp = get_interface_config(interface)
+            self.assertEqual(ifindex, tmp['ifindex'])
+            info_data = tmp['linkinfo']['info_data']
+            self.assertEqual(source_if, info_data['link'])
+            if encapsulation == 'gre':
+                self.assertTrue(info_data['pmtudisc'])
+                ttl = 64 if delete == ['parameters'] else 0
+                self.assertEqual(ttl, info_data['ttl'])
+            else:
+                self.assertEqual('0x00000', info_data['flowlabel'])
+                self.assertNotIn('ip6_tnl_f_use_orig_flowlabel', info_data)
+
+            self.cli_delete(base + ['source-address'])
+            if encapsulation == 'gre':
+                # only GRE tunnels work without a remote
+                self.cli_delete(base + ['remote'])
+            self.cli_commit()
+
+            info_data = get_interface_config(interface)['linkinfo']['info_data']
+            self.assertEqual(source_if, info_data['link'])
+            self.assertEqual('any', info_data['local'])
+            if encapsulation == 'gre':
+                self.assertEqual('any', info_data['remote'])
+
+            self.cli_delete(base)
+            self.cli_commit()
+
     def test_erspan_v1(self):
         interface = f'tun1070'
         encapsulation = 'erspan'

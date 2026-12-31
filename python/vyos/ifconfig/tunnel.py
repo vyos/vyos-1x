@@ -139,7 +139,16 @@ class TunnelIf(Interface):
         else:
             mapping = { **self.mapping, **self.mapping_ipv4 }
 
-        cmd = ['ip', 'tunnel', 'change', self.ifname, 'mode', self.config['encapsulation']]
+        # The kernel ignores "ip tunnel change" for an ip6gre tunnel unless its
+        # addresses, key or source interface change as well
+        if self.config['encapsulation'] == 'ip6gre':
+            cmd = ['ip', 'link', 'set', 'dev', self.ifname]
+            # Without an MTU the kernel recalculates it from the route to remote
+            if 'mtu' in self.config:
+                cmd += ['mtu', str(self.config['mtu'])]
+            cmd += ['type', 'ip6gre']
+        else:
+            cmd = ['ip', 'tunnel', 'change', self.ifname, 'mode', self.config['encapsulation']]
         for vyos_key, iproute2_key in mapping.items():
             # dict_search will return an empty dict "{}" for valueless nodes like
             # "parameters.nolearning" - thus we need to test the nodes existence
@@ -149,6 +158,15 @@ class TunnelIf(Interface):
                 cmd += [iproute2_key]
             elif tmp != None:
                 cmd += [iproute2_key, str(tmp)]
+
+        # iproute2 keeps every option it is not handed, reset an unset option
+        # that has no default value
+        for vyos_key, iproute2_args in [
+            ('parameters.ip.no_pmtu_discovery', ['pmtudisc']),
+            ('parameters.ipv6.flowlabel', ['flowlabel', '0']),
+        ]:
+            if vyos_key in mapping and dict_search(vyos_key, self.config) is None:
+                cmd += iproute2_args
 
         self._cmdl(cmd)
 
