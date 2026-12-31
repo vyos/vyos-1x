@@ -15,6 +15,7 @@
 
 """RAID related functions"""
 
+from os import uname
 from pathlib import Path
 from shutil import copy
 from dataclasses import dataclass
@@ -78,13 +79,18 @@ def clear():
     run(command)
 
 
+# The live rootfs carries no initrd of its own, update_initramfs() creates it
+INITRAMFS_PATH: str = f'/boot/initrd.img-{uname().release}'
+
 def update_initramfs() -> None:
     """Update initramfs"""
     mdadm_script = '/etc/initramfs-tools/scripts/local-top/mdadm'
     copy('/usr/share/initramfs-tools/scripts/local-block/mdadm', mdadm_script)
     p = Path(mdadm_script)
     p.write_text(p.read_text().replace('$((COUNT + 1))', '20'))
-    command: list[str] = ['update-initramfs', '-u']
+    # Without -k, update-initramfs only picks kernels that already have an
+    # initrd below /boot and silently does nothing otherwise
+    command: list[str] = ['update-initramfs', '-u', '-k', uname().release]
     cmdl(command)
 
 def update_default(target_dir: str) -> None:

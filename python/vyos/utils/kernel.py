@@ -384,16 +384,17 @@ def get_crash_kernel_size() -> int:
 
 
 def kexec_reload(cmdline: str) -> None:
-    """Reboot into /boot/vmlinuz with the given cmdline via kexec"""
+    """Reboot into the running kernel with the given cmdline via kexec"""
 
+    from vyos.utils.boot import boot_image_file
     from vyos.utils.process import cmdl
 
     cmdl(
         [
             'kexec',
             '--load',
-            '/boot/vmlinuz',
-            '--initrd=/boot/initrd.img',
+            boot_image_file('vmlinuz'),
+            f'--initrd={boot_image_file("initrd.img")}',
             f'--command-line={cmdline}',
             '--kexec-file-syscall',
         ]

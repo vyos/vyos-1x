@@ -38,3 +38,14 @@ def boot_configuration_success() -> bool:
 def is_uefi_system() -> bool:
     efi_fw_dir = '/sys/firmware/efi'
     return os.path.exists(efi_fw_dir) and os.path.isdir(efi_fw_dir)
+
+def boot_image_file(name: str) -> str:
+    """ Path of the running kernel or initrd, e.g. 'vmlinuz' or 'initrd.img'.
+    Installed systems bind-mount their image directory over /boot, a live
+    boot only has these files on the boot medium.
+    """
+    path = f'/boot/{name}'
+    live_path = f'/usr/lib/live/mount/medium/live/{name}'
+    if not os.path.exists(path) and os.path.exists(live_path):
+        return live_path
+    return path
