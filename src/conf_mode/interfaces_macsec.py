@@ -83,6 +83,15 @@ def get_config(config=None):
     if 'static_arp' in macsec:
         set_dependents('static_arp', conf)
 
+    # If MPLS interface is configured, set the dependency
+    mpls_path = ['protocols', 'mpls', 'interface', ifname]
+
+    if 'deleted' in macsec and conf.exists(mpls_path):
+        raise ConfigError(f'Interface {ifname} is still defined in MPLS interfaces')
+
+    if conf.exists(mpls_path) or conf.exists_effective(mpls_path):
+        set_dependents('mpls', conf)
+
     # Check vrf membership, to ensure firewall is updated
     if is_vrf_changed(conf, ifname):
         set_dependents('firewall', conf)
