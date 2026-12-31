@@ -143,6 +143,13 @@ def get_config(config=None):
                 tunnel.update({'options_changed': {}})
                 break
 
+        # "ip tunnel change" keeps any endpoint it is not handed, a removed
+        # one is only cleared by re-creating the tunnel
+        for cli_option in ['source-address', 'source-interface', 'remote']:
+            if (is_node_changed(conf, base + [ifname, cli_option]) and
+                cli_option.replace('-', '_') not in tunnel):
+                tunnel.update({'endpoint_removed': {}})
+
         tmp = is_node_changed(conf, base + [ifname, 'parameters', 'ip', 'key'])
         if tmp: tunnel.update({'key_changed': {}})
 
@@ -352,7 +359,7 @@ def apply(tunnel):
 
     if ('deleted' in tunnel or 'encapsulation_changed' in tunnel or encap in
         ['gretap', 'ip6gretap', 'erspan', 'ip6erspan'] or remote in ['any'] or
-        'key_changed' in tunnel):
+        'key_changed' in tunnel or 'endpoint_removed' in tunnel):
         if interface_exists(interface):
             tmp = Interface(interface)
             tmp.remove()

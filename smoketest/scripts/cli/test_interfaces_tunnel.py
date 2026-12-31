@@ -828,5 +828,43 @@ class TunnelInterfaceTest(BasicInterfaceTest.TestCase):
             self.assertEqual(remote, tmp['remote'])
             self.assertEqual(source_if, tmp['link'])
 
+    def test_tunnel_endpoints_removed(self):
+        # "ip tunnel change" keeps any endpoint it is not handed, an endpoint
+        # deleted from the CLI must still be gone from the Kernel
+        interface = 'tun1100'
+        base = self._base_path + [interface]
+        for encapsulation, local, remote in [
+            ('gre', self.local_v4, remote_ip4),
+            ('ip6ip6', self.local_v6, remote_ip6),
+        ]:
+            self.cli_set(base + ['encapsulation', encapsulation])
+            self.cli_set(base + ['source-address', local])
+            self.cli_set(base + ['source-interface', source_if])
+            self.cli_set(base + ['remote', remote])
+            self.cli_commit()
+
+            self.cli_delete(base + ['source-interface'])
+            self.cli_commit()
+            tmp = get_interface_config(interface)['linkinfo']['info_data']
+            self.assertNotIn('link', tmp)
+            self.assertEqual(local, tmp['local'])
+
+            self.cli_set(base + ['source-interface', source_if])
+            self.cli_delete(base + ['source-address'])
+            self.cli_commit()
+            tmp = get_interface_config(interface)['linkinfo']['info_data']
+            self.assertEqual(source_if, tmp['link'])
+            self.assertEqual('any', tmp['local'])
+
+            # only GRE accepts a tunnel without remote
+            if encapsulation == 'gre':
+                self.cli_delete(base + ['remote'])
+                self.cli_commit()
+                tmp = get_interface_config(interface)['linkinfo']['info_data']
+                self.assertEqual('any', tmp['remote'])
+
+            self.cli_delete(base)
+            self.cli_commit()
+
 if __name__ == '__main__':
     unittest.main(verbosity=2, failfast=VyOSUnitTestSHIM.TestCase.debug_on())
