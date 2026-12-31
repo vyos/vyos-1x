@@ -26,6 +26,7 @@ from vyos.utils.convert import encode_to_base64
 from vyos.utils.process import process_named_running
 from vyos.utils.process import rc_cmd
 from vyos.utils.file import read_file
+from vyos.utils.vti_updown_db import VTI_WANT_UP_IFLIST
 from vyos.xml_ref import default_value
 
 
@@ -603,6 +604,38 @@ class TestVPNIPsec(VyOSUnitTestSHIM.TestCase):
 
         # Disable PKI
         self.tearDownPKI()
+
+    def test_site_to_site_vti_reset_on_start(self):
+        # A VTI kept up only by a CHILD_SA of a previous charon instance goes
+        # down when strongSwan starts
+        vti = 'vti10'
+        self.cli_set(vti_path + [vti, 'address', '10.1.1.1/24'])
+        self.cli_set(
+            base_path + ['authentication', 'psk', connection_name, 'id', peer_ip]
+        )
+        self.cli_set(
+            base_path + ['authentication', 'psk', connection_name, 'secret', secret]
+        )
+        peer_base_path = base_path + ['site-to-site', 'peer', connection_name]
+        self.cli_set(peer_base_path + ['authentication', 'mode', 'pre-shared-secret'])
+        self.cli_set(peer_base_path + ['connection-type', 'none'])
+        self.cli_set(peer_base_path + ['ike-group', ike_group])
+        self.cli_set(peer_base_path + ['default-esp-group', esp_group])
+        self.cli_set(peer_base_path + ['local-address', '192.0.2.10'])
+        self.cli_set(peer_base_path + ['remote-address', peer_ip])
+        self.cli_set(peer_base_path + ['vti', 'bind', vti])
+        self.cli_commit()
+        self.assertEqual(Interface(vti).get_admin_state(), 'down')
+
+        rc_cmd(
+            f'sudo tee {VTI_WANT_UP_IFLIST}', input=f'{vti}:{connection_name}-vti:v4'
+        )
+        rc_cmd(f'sudo ip link set {vti} up')
+        self.assertEqual(Interface(vti).get_admin_state(), 'up')
+
+        rc_cmd('sudo systemctl restart strongswan')
+        self.assertEqual(Interface(vti).get_admin_state(), 'down')
+        self.assertNotIn(':', read_file(VTI_WANT_UP_IFLIST))
 
 
     def test_site_to_site_vti_ts_afi(self):
