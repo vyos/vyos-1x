@@ -179,6 +179,25 @@ def __prepare_secret_paths(config_tree, secret_paths):
 
     secret_paths = secret_paths + ospf_paths
 
+    # Fixup for dynamic DNS passwords and TSIG key secrets, the latter nested
+    # under a second tag node
+    ddns_base_path = ['service', 'dns', 'dynamic', 'name']
+    ddns_paths = []
+    if config_tree.exists(ddns_base_path):
+        for n in config_tree.list_nodes(ddns_base_path):
+            ddns_paths.append(
+                {'path': ddns_base_path + [n, 'password'], 'func': __anonymize_password}
+            )
+            ddns_paths.append(
+                {
+                    'base_path': ddns_base_path + [n, 'tsig-key'],
+                    'secret_path': ['secret'],
+                    'func': __anonymize_password,
+                }
+            )
+
+    secret_paths = secret_paths + ddns_paths
+
     return secret_paths
 
 def __strip_private(ct, secret_paths):
