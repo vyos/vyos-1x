@@ -36,8 +36,10 @@ from vyos.vpp.config_verify import verify_vpp_tunnel_source_address
 from vyos.vpp.config_verify import verify_vpp_remove_interface
 from vyos.vpp.utils import cli_ethernet_with_vifs_ifaces
 from vyos.vpp import status as vpp_status
+from vyos.vpp.dependents import apply_running_dependents
 from vyos.vpp.interface_rollback import rollback
 from vyos.vpp.interface_rollback import running_config
+from vyos.vpp.interface_rollback import store_dependents
 from vyos.vpp.state_check.interfaces import check_interfaces
 
 
@@ -80,25 +82,8 @@ def _interface_config(conf) -> dict:
     return config
 
 
-def get_config(config=None) -> dict:
-    """Get VXLAN interface configuration
-
-    Args:
-        config (vyos.config.Config, optional): The VyOS configuration dictionary
-    Returns:
-        dict: VXLAN interface configuration
-    """
-    conf = config if config else Config()
-
-    config = _interface_config(conf)
-    if 'remove_vpp' in config:
-        return config
-
-    # The version before this commit, to go back to if the change fails
-    if 'new_interface' not in config and 'deleted' not in config:
-        config['previous'] = _interface_config(running_config(conf))
-
-    # Dependency
+def _set_dependents(config: dict, conf) -> None:
+    """Set the dependents of the interface as configured in conf"""
     ifname = config['ifname']
 
     if ifname in config['xconn_members']:
@@ -123,8 +108,26 @@ def get_config(config=None) -> dict:
     if 'static_arp' in config:
         set_dependents('static_arp', conf)
 
-    # A copy for the rollback: call_dependents() empties the list
-    config['dependents'] = list(conf.dependency_list)
+
+def get_config(config=None) -> dict:
+    """Get VXLAN interface configuration
+
+    Args:
+        config (vyos.config.Config, optional): The VyOS configuration dictionary
+    Returns:
+        dict: VXLAN interface configuration
+    """
+    conf = config if config else Config()
+
+    config = _interface_config(conf)
+    if 'remove_vpp' in config:
+        return config
+
+    # The version before this commit, to go back to if the change fails
+    if 'new_interface' not in config and 'deleted' not in config:
+        config['previous'] = _interface_config(running_config(conf))
+
+    store_dependents(config, conf, _set_dependents)
     return config
 
 
@@ -205,6 +208,7 @@ def apply(config):
         # The interface must be in VPP with the configured
         # admin state; a difference fails the commit
         check_interfaces(vxlan.vpp, config)
+        apply_running_dependents(config)
         call_dependents()
     except Exception as e:
         vpp_status.record_boot_failure(ifname, e)

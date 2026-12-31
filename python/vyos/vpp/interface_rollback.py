@@ -23,8 +23,11 @@ vpp.py is handled by vpp-failure-handler.service instead.
 """
 
 from vyos.config import Config
+from vyos.configdep import called_as_dependent
 from vyos.configsource import ConfigSourceTree
 from vyos.vpp import status as vpp_status
+from vyos.vpp.dependents import run_dependents
+from vyos.vpp.dependents import store_running_dependents
 from vyos.vpp.state_check.interfaces import check_interfaces
 
 
@@ -42,6 +45,25 @@ def running_config(conf) -> Config:
     )
 
 
+def store_dependents(config: dict, conf, set_interface_dependents) -> None:
+    """Set the dependents of an interface and store them for the rollback"""
+    # vpp.py restores the whole previous VPP configuration itself
+    if 'previous' in config and not called_as_dependent():
+        store_running_dependents(
+            config, conf, lambda c: set_interface_dependents(config['previous'], c)
+        )
+
+    set_interface_dependents(config, conf)
+    # For the rollback, besides the running ones: those that already ran keep
+    # their change, and PPPoE and static ARP need the configuration being committed
+    called = getattr(conf, 'scripts_called', [])
+    config['dependents'] = [
+        d
+        for d in conf.dependency_list
+        if d.__name__ in called or not d.__name__.startswith('vpp_')
+    ]
+
+
 def _apply_previous(interface_class, config: dict) -> list[str]:
     """Create the interface again as it was; return the errors of its dependents"""
     previous = config['previous']
@@ -50,18 +72,10 @@ def _apply_previous(interface_class, config: dict) -> list[str]:
     interface.remove()
     interface.update(previous)
     check_interfaces(interface.vpp, previous)
-    # Dependents, e.g. a bridge or NAT, are applied with the configuration being
-    # committed, not the previous one: their own changes must not be lost
-    errors = []
-    for dependent in config['dependents']:
-        # One that fails must not stop the others
-        try:
-            dependent()
-        except Exception as e:
-            errors.append(
-                f'dependent {dependent.__name__}: {vpp_status.unwrap_error(e)}'
-            )
-    return errors
+    # ACL, NAT, bridge etc. are applied with the running configuration: the one
+    # being committed may be what they refused. Their own changes are not lost:
+    # those come later in this commit. One that already ran keeps its change
+    return run_dependents(config['running_dependents'] + config['dependents'])
 
 
 def rollback(interface_class, config: dict) -> str:

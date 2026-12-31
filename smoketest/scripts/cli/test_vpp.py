@@ -1521,6 +1521,20 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         out = vpp.api.nat44_show_running_config().forwarding_enabled
         self.assertTrue(out)
 
+        # Restart VPP and change an interface used by the unchanged NAT44 in the
+        # same commit: NAT44 must find the interface in VPP
+        loopback = 'vpplo1'
+        self.cli_set(interfaces_path + ['loopback', loopback])
+        self.cli_set(base_nat + ['interface', 'inside', loopback])
+        self.cli_commit()
+
+        self.cli_set(base_path + ['settings', 'ignore-kernel-routes'])
+        self.cli_set(interfaces_path + ['loopback', loopback, 'description', 'nat'])
+        self.cli_commit()
+
+        _, out = rc_cmd('sudo vppctl show nat44 interfaces')
+        self.assertIn(f'{vpp_iface_name_transform(loopback)} in', out)
+
     def test_15_1_vpp_sflow(self):
         base_sflow = ['system', 'sflow']
         sampling_rate = '1500'
@@ -2407,6 +2421,113 @@ class TestVPP(VyOSUnitTestSHIM.TestCase):
         self.assertEqual(len(acl_interfaces), 1)
         self.assertEqual(
             list(acl_interfaces[0].acls)[: acl_interfaces[0].count], [acl_index]
+        )
+
+        # Change the bond mode again, with a refused change of the ACL in the
+        # same commit: the running ACL must be assigned to the recreated VIF
+        self.cli_set(base_bond + [bond, 'mode', 'active-backup'])
+        self.cli_set(base_acl + ['tag-name', acl_name, 'rule', '20', 'protocol', 'tcp'])
+        with self.assertRaisesRegex(
+            ConfigSessionError, wrapped_error_regex('action must be defined')
+        ):
+            self.cli_commit()
+        self.cli_discard()
+
+        vpp = VPPControl()
+        iface_index = vpp.get_sw_if_index(bond_vif_vpp)
+        self.assertIsNotNone(iface_index)
+
+        acl_interfaces = [
+            entry
+            for entry in vpp.api.acl_interface_list_dump()
+            if entry.sw_if_index == iface_index and entry.count != 0
+        ]
+        self.assertEqual(len(acl_interfaces), 1)
+        self.assertEqual(acl_interfaces[0].n_input, 1)
+        self.assertEqual(
+            list(acl_interfaces[0].acls)[: acl_interfaces[0].count],
+            [
+                acl.acl_index
+                for acl in vpp.api.acl_dump(acl_index=0xFFFFFFFF)
+                if acl.tag == acl_name
+            ],
+        )
+
+        # Add the VIF to a bridge, which the ACL refuses: the bond is returned
+        # to its previous configuration and must get the ACL back
+        self.cli_set(base_bond + [bond, 'description', 'refused'])
+        self.cli_set(
+            interfaces_path + ['bridge', 'vppbr1', 'member', 'interface', bond_vif]
+        )
+        with self.assertRaisesRegex(
+            ConfigSessionError,
+            wrapped_error_regex('was returned to its previous configuration'),
+        ):
+            self.cli_commit()
+        self.cli_discard()
+
+        vpp = VPPControl()
+        iface_index = vpp.get_sw_if_index(bond_vif_vpp)
+        self.assertIsNotNone(iface_index)
+
+        acl_interfaces = [
+            entry
+            for entry in vpp.api.acl_interface_list_dump()
+            if entry.sw_if_index == iface_index and entry.count != 0
+        ]
+        self.assertEqual(len(acl_interfaces), 1)
+        self.assertEqual(acl_interfaces[0].n_input, 1)
+        self.assertEqual(
+            list(acl_interfaces[0].acls)[: acl_interfaces[0].count],
+            [
+                acl.acl_index
+                for acl in vpp.api.acl_dump(acl_index=0xFFFFFFFF)
+                if acl.tag == acl_name
+            ],
+        )
+
+        # Restart VPP, with a refused change of the ACL in the same commit:
+        # the running ACL must be in VPP again
+        self.cli_set(base_path + ['settings', 'ignore-kernel-routes'])
+        self.cli_set(base_acl + ['tag-name', acl_name, 'rule', '20', 'protocol', 'tcp'])
+        with self.assertRaisesRegex(
+            ConfigSessionError, wrapped_error_regex('action must be defined')
+        ):
+            self.cli_commit()
+        self.cli_discard()
+
+        vpp = VPPControl()
+        iface_index = vpp.get_sw_if_index(bond_vif_vpp)
+        self.assertIsNotNone(iface_index)
+
+        acl_interfaces = [
+            entry
+            for entry in vpp.api.acl_interface_list_dump()
+            if entry.sw_if_index == iface_index and entry.count != 0
+        ]
+        self.assertEqual(len(acl_interfaces), 1)
+        self.assertEqual(acl_interfaces[0].n_input, 1)
+        self.assertEqual(
+            list(acl_interfaces[0].acls)[: acl_interfaces[0].count],
+            [
+                acl.acl_index
+                for acl in vpp.api.acl_dump(acl_index=0xFFFFFFFF)
+                if acl.tag == acl_name
+            ],
+        )
+
+        # Restart VPP, change the bond and delete the ACL in the same commit:
+        # the deleted ACL must not return to VPP
+        self.cli_delete(base_path + ['settings', 'ignore-kernel-routes'])
+        self.cli_set(base_bond + [bond, 'description', 'without-acl'])
+        self.cli_delete(base_path + ['acl'])
+        self.cli_commit()
+
+        vpp = VPPControl()
+        self.assertIsNotNone(vpp.get_sw_if_index(bond_vif_vpp))
+        self.assertNotIn(
+            acl_name,
+            [acl.tag for acl in vpp.api.acl_dump(acl_index=0xFFFFFFFF)],
         )
 
     def test_24_vpp_lcp_vrf_table_sync(self):

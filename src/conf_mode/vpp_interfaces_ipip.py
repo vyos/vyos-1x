@@ -32,8 +32,10 @@ from vyos.vpp.config_verify import (
 )
 from vyos.vpp.utils import cli_ethernet_with_vifs_ifaces
 from vyos.vpp import status as vpp_status
+from vyos.vpp.dependents import apply_running_dependents
 from vyos.vpp.interface_rollback import rollback
 from vyos.vpp.interface_rollback import running_config
+from vyos.vpp.interface_rollback import store_dependents
 from vyos.vpp.state_check.interfaces import check_interfaces
 
 
@@ -74,6 +76,25 @@ def _interface_config(conf) -> dict:
     return config
 
 
+def _set_dependents(config: dict, conf) -> None:
+    """Set the dependents of the interface as configured in conf"""
+    ifname = config['ifname']
+
+    if ifname in config['xconn_members']:
+        for xconn_iface in config['xconn_members'][ifname]:
+            set_dependents('vpp_interfaces_xconnect', conf, xconn_iface)
+
+    # NAT dependency
+    if conf.exists(['vpp', 'nat', 'nat44']):
+        set_dependents('vpp_nat_nat44', conf)
+    if conf.exists(['vpp', 'nat', 'cgnat']):
+        set_dependents('vpp_nat_cgnat', conf)
+
+    # ACL dependency
+    if conf.exists(['vpp', 'acl']):
+        set_dependents('vpp_acl', conf)
+
+
 def get_config(config=None) -> dict:
     """Get IPIP interface configuration
 
@@ -92,25 +113,7 @@ def get_config(config=None) -> dict:
     if 'new_interface' not in config and 'deleted' not in config:
         config['previous'] = _interface_config(running_config(conf))
 
-    # Dependency
-    ifname = config['ifname']
-
-    if ifname in config['xconn_members']:
-        for xconn_iface in config['xconn_members'][ifname]:
-            set_dependents('vpp_interfaces_xconnect', conf, xconn_iface)
-
-    # NAT dependency
-    if conf.exists(['vpp', 'nat', 'nat44']):
-        set_dependents('vpp_nat_nat44', conf)
-    if conf.exists(['vpp', 'nat', 'cgnat']):
-        set_dependents('vpp_nat_cgnat', conf)
-
-    # ACL dependency
-    if conf.exists(['vpp', 'acl']):
-        set_dependents('vpp_acl', conf)
-
-    # A copy for the rollback: call_dependents() empties the list
-    config['dependents'] = list(conf.dependency_list)
+    store_dependents(config, conf, _set_dependents)
     return config
 
 
@@ -169,6 +172,7 @@ def apply(config):
         # The interface must be in VPP with the configured
         # admin state; a difference fails the commit
         check_interfaces(ipip.vpp, config)
+        apply_running_dependents(config)
         call_dependents()
     except Exception as e:
         vpp_status.record_boot_failure(ifname, e)

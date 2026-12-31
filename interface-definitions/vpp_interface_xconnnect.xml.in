@@ -7,7 +7,7 @@
           <tagNode name="xconnect" owner="${vyos_conf_scripts_dir}/vpp_interfaces_xconnect.py">
             <properties>
               <help>Layer 2 cross-connect</help>
-              <priority>325</priority>
+              <priority>326</priority>
               <constraint>
                 <regex>vppxcon[0-9]+</regex>
               </constraint>
