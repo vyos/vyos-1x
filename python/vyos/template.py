@@ -541,9 +541,9 @@ def _get_esp_ike_cipher(group_config, ike_group=None, esn=True):
         'dh-group30' : 'ecp512bp',
         'dh-group31' : 'curve25519',
         'dh-group32' : 'curve448',
-        'dh-group33' : 'mlkem512',
-        'dh-group34' : 'mlkem768',
-        'dh-group35' : 'mlkem1024',
+        'dh-group35' : 'mlkem512',
+        'dh-group36' : 'mlkem768',
+        'dh-group37' : 'mlkem1024',
     }
 
     ciphers = []
