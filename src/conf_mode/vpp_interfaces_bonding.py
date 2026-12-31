@@ -22,6 +22,7 @@ from vyos.configdep import set_dependents, call_dependents
 from vyos.configverify import verify_mtu_ipv6
 from vyos.configverify import verify_vlan_config
 from vyos import ConfigError
+from vyos.vpp.config_resource_checks.capacity import ResourceCheck
 from vyos.utils.assertion import assert_mac
 from vyos.utils.process import is_systemd_service_active
 
@@ -188,6 +189,10 @@ def get_config(config=None) -> dict:
 
     # A copy for the rollback: call_dependents() empties the list
     config['dependents'] = list(conf.dependency_list)
+
+    # VPP resources this change takes without restarting VPP
+    config['vpp_resource_check'] = ResourceCheck.for_runtime(conf)
+
     return config
 
 
@@ -264,6 +269,10 @@ def verify(config):
     verify_mtu_ipv6(config)
     # Validate VLAN sub-interfaces, incl. MTU against the parent
     verify_vlan_config(config)
+
+    # VPP resources this change takes (runtime headroom check)
+    if config.get('vpp_resource_check'):
+        config['vpp_resource_check'].verify()
 
 
 def generate(config):

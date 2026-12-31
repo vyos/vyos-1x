@@ -14,6 +14,7 @@
 #
 
 from vyos import ConfigError
+from vyos.vpp.config_resource_checks.capacity import ResourceCheck
 from vyos.config import Config
 from vyos.vpp.sflow import SFlow
 
@@ -79,6 +80,9 @@ def get_config(config=None) -> dict:
         ).keys()
     )
 
+    # VPP resources this change takes without restarting VPP
+    config['vpp_resource_check'] = ResourceCheck.for_runtime(conf)
+
     return config
 
 
@@ -106,6 +110,10 @@ def verify(config):
         raise ConfigError(
             '"sflow vpp" must be defined under system sflow configuration'
         )
+
+    # VPP resources this change takes (runtime headroom check)
+    if config.get('vpp_resource_check'):
+        config['vpp_resource_check'].verify()
 
 
 def generate(config):

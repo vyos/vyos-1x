@@ -23,6 +23,7 @@ import psutil
 from vyos.utils.process import cmdl
 from vyos.vpp.utils import human_memory_to_bytes
 from vyos.vpp.config_resource_checks.resource_defaults import default_resource_map
+from vyos.vpp.config_resource_checks.cost_model import tap_buffers
 
 
 # VPP buffers default per NUMA node
@@ -184,12 +185,19 @@ def total_memory_required(settings: dict) -> dict:
     return memory
 
 
-def buffers_required(settings: dict) -> int:
+def buffers_required(settings: dict, lcp_taps: int = 0) -> int:
     """
     Calculate total VPP buffer requirements based on interface settings and workers.
+
+    Args:
+        settings: 'vpp settings' configuration dictionary
+        lcp_taps: number of linux-cp kernel taps (DPDK NICs, loopback, bonding,
+            VXLAN, GRE and IPIP interfaces). Each takes 256 buffers per worker.
     """
+
     workers = int(settings['resource_allocation']['cpu_cores'])
     buffers_total = 0
+
     for ifname, iface_config in settings.get('interface', {}).items():
         # Do not include XDP interfaces in buffer calculations.
         # Unlike DPDK, XDP does not use VPP-managed mbufs for RX/TX rings,
@@ -218,4 +226,30 @@ def buffers_required(settings: dict) -> int:
     buffers_total = int(buffers_total * 2.5)
 
     # Enforce minimum required by VPP (16K buffers)
-    return max(buffers_total, MIN_BUFFERS)
+    buffers_total = max(buffers_total, MIN_BUFFERS)
+
+    # Every linux-cp tap fills its RX ring with 256 buffers per worker (at
+    # least one). This is measured usage, so the safety margin above does not
+    # apply. Only the taps configured now are counted: the pool has no room
+    # for taps added later while VPP runs.
+    if lcp_taps:
+        cpu_cores = int(settings['resource_allocation']['cpu_cores'])
+        buffers_total += lcp_taps * tap_buffers(cpu_cores - 1)
+
+    return buffers_total
+
+
+def hugepages_sufficient(settings: dict) -> bool:
+    """
+    Whether the HugePages memory needed by these settings is reserved on
+    the system (VPP not running)
+    """
+
+    required = total_memory_required(settings)
+    available = get_available_memory()
+
+    for page_size in ('2M', '1G'):
+        if required.get(page_size):
+            if required[page_size] > (available.get(page_size) or 0):
+                return False
+    return True
