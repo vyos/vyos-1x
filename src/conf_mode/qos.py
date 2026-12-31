@@ -36,7 +36,6 @@ from vyos.qos import RoundRobin
 from vyos.qos import TrafficShaper
 from vyos.qos import TrafficShaperHFSC
 from vyos.utils.dict import dict_search_args
-from vyos.utils.dict import dict_search_recursive
 from vyos.utils.process import run
 from vyos import ConfigError
 from vyos import airbag
@@ -60,16 +59,20 @@ map_vyops_tc = {
     'shaper_hfsc'      : TrafficShaperHFSC,
 }
 
+def get_policy_type(qos, policy_name):
+    # Return the type (e.g. shaper, limiter) of the policy with the given name,
+    # or None if there is no such policy. Only policy names are compared, a
+    # class or match inside a policy can carry the same name.
+    for policy_type, policies in qos.get('policy', {}).items():
+        if policy_name in policies:
+            return policy_type
+    return None
+
 def get_shaper(qos, interface_config, direction):
     policy_name = interface_config[direction]
-    # An interface might have a QoS configuration, search the used
-    # configuration referenced by this. Path will hold the dict element
-    # referenced by the config, as this will be of sort:
-    #
-    # ['policy', 'drop_tail', 'foo-dtail'] <- we are only interested in
-    # drop_tail as the policy/shaper type
-    _, path = next(dict_search_recursive(qos, policy_name))
-    shaper_type = path[1]
+    # An interface might have a QoS configuration, search the policy
+    # referenced by this, e.g. policy drop_tail foo-dtail
+    shaper_type = get_policy_type(qos, policy_name)
     shaper_config = qos['policy'][shaper_type][policy_name]
 
     return (map_vyops_tc[shaper_type], shaper_config)
@@ -282,11 +285,13 @@ def verify(qos):
                 #
                 # We check if the policy name occurs more then once - error out
                 # if this is true
-                counter = 0
-                for _, path in dict_search_recursive(qos['policy'], policy):
-                    counter += 1
-                    if counter > 1:
-                        raise ConfigError(f'Conflicting policy name "{policy}", already in use!')
+                #
+                # Only the policy names of each policy type are compared. A
+                # class, match or option that happens to share the name of a
+                # policy is not a conflict.
+                counter = sum(policy in names for names in qos['policy'].values())
+                if counter > 1:
+                    raise ConfigError(f'Conflicting policy name "{policy}", already in use!')
 
                 if 'class' in policy_config:
                     for cls, cls_config in policy_config['class'].items():
@@ -329,7 +334,7 @@ def verify(qos):
                 continue
 
             policy_name = interface_config[direction]
-            if 'policy' not in qos or list(dict_search_recursive(qos['policy'], policy_name)) == []:
+            if get_policy_type(qos, policy_name) is None:
                 raise ConfigError(f'Selected QoS policy "{policy_name}" does not exist!')
 
             shaper_type, shaper_config = get_shaper(qos, interface_config, direction)

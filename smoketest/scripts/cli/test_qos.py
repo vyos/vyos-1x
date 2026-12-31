@@ -1608,5 +1608,46 @@ class TestQoS(VyOSUnitTestSHIM.TestCase):
         self.cli_delete(['interfaces', 'dummy', redirect])
 
 
+    def test_30_policy_name_reused_in_child_node(self):
+        # A class match named like its policy is not a conflicting policy name
+        interface = self._interfaces[0]
+        policy_name = 'VOIP'
+        shaper_path = base_path + ['policy', 'shaper', policy_name]
+        class_path = shaper_path + ['class', '10']
+
+        self.cli_set(base_path + ['interface', interface, 'egress', policy_name])
+        self.cli_set(shaper_path + ['bandwidth', '100mbit'])
+        self.cli_set(shaper_path + ['default', 'bandwidth', '20mbit'])
+        self.cli_set(class_path + ['bandwidth', '50mbit'])
+        self.cli_set(class_path + ['match', policy_name, 'ip', 'dscp', '46'])
+
+        # commit changes
+        self.cli_commit()
+
+        # A policy of another type whose match is named like the first policy,
+        # while the first policy has a match named like the second one. Both
+        # policies must be found by their own name when used on an interface.
+        other_name = 'LIMIT'
+        other_path = base_path + ['policy', 'limiter', other_name]
+        self.cli_set(class_path + ['match', other_name, 'ip', 'dscp', '34'])
+        self.cli_set(other_path + ['default', 'bandwidth', '10mbit'])
+        self.cli_set(other_path + ['class', '10', 'bandwidth', '5mbit'])
+        self.cli_set(other_path + ['class', '10', 'match', policy_name, 'ip', 'dscp', '46'])
+        self.cli_set(base_path + ['interface', interface, 'ingress', other_name])
+
+        # commit changes
+        self.cli_commit()
+
+        # The same name for two policies of a different type is still refused
+        limiter_path = base_path + ['policy', 'limiter', policy_name]
+        self.cli_set(limiter_path + ['default', 'bandwidth', '10mbit'])
+        with self.assertRaisesRegex(ConfigSessionError, 'Conflicting policy name'):
+            self.cli_commit()
+        self.cli_delete(limiter_path)
+
+        # commit changes
+        self.cli_commit()
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2, failfast=VyOSUnitTestSHIM.TestCase.debug_on())
