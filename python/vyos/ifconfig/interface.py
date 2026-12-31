@@ -721,8 +721,8 @@ class Interface(Control):
         if 'netns' in self.config:
             return False
 
-        tmp = self.get_vrf()
-        if tmp == vrf:
+        # get_vrf() returns None outside of a VRF, callers pass ''
+        if (self.get_vrf() or '') == (vrf or ''):
             return False
 
         # Get current VRF table ID
