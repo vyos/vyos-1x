@@ -48,6 +48,7 @@ from vyos.utils.process import is_systemd_service_active
 from vyos.utils.process import stop_systemd_unit
 from vyos.utils.process import run
 from vyos.utils.process import cmdl
+from vyos.utils.process import rc_cmd
 from vyos.utils.file import read_file
 from vyos.utils.file import write_file
 from vyos.utils.network import is_intf_addr_assigned
@@ -365,6 +366,10 @@ class Interface(Control):
 
     @classmethod
     def exists(cls, ifname: str, netns: str=None) -> bool:
+        # same check as vyos.utils.network.interface_exists() - sysfs only
+        # covers the default namespace
+        if not netns:
+            return os.path.isdir(f'/sys/class/net/{ifname}')
         cmd = f'ip link show dev {ifname}'
         if netns:
            cmd = f'ip netns exec {netns} {cmd}'
@@ -403,6 +408,10 @@ class Interface(Control):
 
         self._admin_state_down_cnt = 0
 
+        # 'ip -json -detail link list' output, only kept during update()
+        self._link_cache_enabled = False
+        self._link_cache = None
+
         # we must have updated config before initialising the Interface
         super().__init__(**kargs)
 
@@ -433,6 +442,48 @@ class Interface(Control):
         if type: cmd += ['type', type]
         self._cmdl(cmd)
 
+    _link_detail_cmd = 'ip -json -detail link list dev {ifname}'
+
+    def _get_command(self, config, name):
+        ifname = config.get('ifname')
+        sysfs = f'/sys/class/net/{ifname}'
+        if (ifname == self.ifname and 'netns' not in self.config and
+                name in ['mtu', 'alias', 'admin_state'] and os.path.isdir(sysfs)):
+            if name == 'mtu':
+                return int(read_file(f'{sysfs}/mtu'))
+            if name == 'alias':
+                return read_file(f'{sysfs}/ifalias')
+            # IFF_UP, include/uapi/linux/if.h
+            return 'up' if int(read_file(f'{sysfs}/flags'), 16) & 0x1 else 'down'
+
+        cmd = self._command_get[name]['shellcmd']
+        if (getattr(self, '_link_cache_enabled', False) and ifname == self.ifname
+                and cmd == self._link_detail_cmd):
+            if self._link_cache is None:
+                from shlex import split
+                self._link_cache = self._cmdl(split(cmd.format(**config)))
+            return self._command_get[name].get('format', lambda _: _)(self._link_cache)
+        return super()._get_command(config, name)
+
+    def _link_config(self):
+        """get_interface_config() of this interface, from the cached link
+        output during update()"""
+        if not getattr(self, '_link_cache_enabled', False):
+            return get_interface_config(self.ifname)
+        if self._link_cache is None:
+            self._link_cache = self._cmdl(
+                ['ip', '-json', '-detail', 'link', 'list', 'dev', self.ifname])
+        return json.loads(self._link_cache)[0]
+
+    def _cmdl(self, command, env=None):
+        # anything that can change what the cached link output shows
+        if (command[:1] == ['bridge'] or 'netns' in command or
+                (command[:2] == ['ip', 'link'] and command[2:3] not in [['show'], ['list']])):
+            self._link_cache = None
+        if command[:1] == ['nft'] and 'list' not in command:
+            self._raw_table_cache = None
+        return super()._cmdl(command, env=env)
+
     def remove(self, skip_delete=False):
         """
         Remove interface from operating system. Removing the interface
@@ -458,9 +509,11 @@ class Interface(Control):
                 continue
             Interface(vlan).remove()
 
-        # Stop WPA supplicant if EAPoL was in use
+        # Stop WPA supplicant if EAPoL was in use - set_eapol() only runs it
+        # with its configuration file in place
         netns = self.config['netns'] if 'netns' in self.config else None
-        stop_systemd_unit(f'wpa_supplicant-wired@{self.ifname}', netns=netns)
+        if os.path.isfile(f'/run/wpa_supplicant/{self.ifname}.conf'):
+            stop_systemd_unit(f'wpa_supplicant-wired@{self.ifname}', netns=netns)
 
         # remove all assigned IP addresses from interface - this is a bit redundant
         # as the kernel will remove all addresses on interface deletion, but we
@@ -506,11 +559,10 @@ class Interface(Control):
 
     def _nft_check_and_run(self, nft_command):
         # nft_command: list[str]
-        # Check if deleting is possible first to avoid raising errors
-        _, err = self._popen(f'nft --check {" ".join(nft_command)} 2>/dev/null')
-        if not err:
-            # Remove map element
-            self._cmdl(['nft'] + nft_command)
+        # A command nft rejects (e.g. deleting an element that is not there)
+        # changes nothing, so it is not checked beforehand
+        rc_cmd(['nft'] + nft_command, vrf=self.config.get('vrf'),
+               netns=self.config.get('netns'))
 
     def _del_interface_from_ct_iface_map(self):
         nft_command = ['delete', 'element', 'inet', 'vrf_zones', 'ct_iface_map',
@@ -785,14 +837,29 @@ class Interface(Control):
             return None
         return self.set_interface('ipv6_cache_tmo', tmo)
 
+    def _raw_table(self, family):
+        """Parsed 'nft -j list table <family> raw', kept during update() until
+        the next nft command of this interface"""
+        cache = getattr(self, '_raw_table_cache', None)
+        if cache is None:
+            cache = self._raw_table_cache = {}
+        if family not in cache or not self._link_cache_enabled:
+            cache[family] = json.loads(
+                self._cmdl(['nft', '-j', 'list', 'table', family, 'raw']))
+        return cache[family]
+
     def _cleanup_mss_rules(self, table, ifname):
         # table: list[str], e.g. ['raw'] or ['ip6', 'raw']
-        results = self._cmdl(['nft', '-a', 'list', 'chain'] + table + ['VYOS_TCP_MSS']).split("\n")
-        for line in results:
-            if f'oifname "{ifname}"' in line:
-                handle_search = re.search('handle (\d+)', line)
-                if handle_search:
-                    self._cmdl(['nft', 'delete', 'rule'] + table + ['VYOS_TCP_MSS', 'handle', handle_search[1]])
+        family = 'ip6' if table[0] == 'ip6' else 'ip'
+        match = {'op': '==', 'left': {'meta': {'key': 'oifname'}}, 'right': ifname}
+        handles = [
+            str(entry['rule']['handle'])
+            for entry in self._raw_table(family).get('nftables', [])
+            if dict_search('rule.chain', entry) == 'VYOS_TCP_MSS'
+            and {'match': match} in entry['rule'].get('expr', [])
+        ]
+        for handle in handles:
+            self._cmdl(['nft', 'delete', 'rule'] + table + ['VYOS_TCP_MSS', 'handle', handle])
 
     def set_tcp_ipv4_mss(self, mss):
         """
@@ -943,7 +1010,7 @@ class Interface(Control):
         """Return the source validation state of the raw table: elements of
         the strict/loose interface sets and the strict map, and the handles
         of the vyos_rpfilter rules referencing each interface set."""
-        table = json.loads(self._cmdl(['nft', '-j', 'list', 'table', family, 'raw']))
+        table = self._raw_table(family)
         elems = {}
         handles = {'rpfilter_strict_ifaces': [], 'rpfilter_loose_ifaces': []}
         for entry in table.get('nftables', []):
@@ -1014,6 +1081,7 @@ class Interface(Control):
             raising=ConfigError,
             message='Source validation nftables check failed',
         )
+        self._raw_table_cache = None
         cmdl(
             ['nft', '-f', rpf_template],
             stderr=STDOUT,
@@ -1236,11 +1304,13 @@ class Interface(Control):
         """
         if state == 'up':
             self._admin_state_down_cnt -= 1
-            if self._admin_state_down_cnt < 1:
+            if self._admin_state_down_cnt < 1 and self.get_admin_state() != state:
                 return self.set_interface('admin_state', state)
         else:
             self._admin_state_down_cnt += 1
-            return self.set_interface('admin_state', state)
+            if self.get_admin_state() != state:
+                return self.set_interface('admin_state', state)
+        return None
 
     def set_path_cost(self, cost):
         """
@@ -1836,8 +1906,13 @@ class Interface(Control):
         # clear existing ingess - ignore errors (e.g. "Error: Cannot find specified
         # qdisc on specified device") - we simply cleanup all stuff here
         if 'qos' not in config:
-            self._popen(f'tc qdisc del dev {source_if} root 2>/dev/null')
-            self._popen(f'tc qdisc del dev {source_if} ingress 2>/dev/null')
+            # Only delete what is there - the default root qdisc has handle 0
+            out, _ = self._popen(['tc', '-j', 'qdisc', 'show', 'dev', source_if])
+            qdiscs = json.loads(out or '[]')
+            if any(q.get('root') and q.get('handle') != '0:' for q in qdiscs):
+                rc_cmd(['tc', 'qdisc', 'del', 'dev', source_if, 'root'])
+            if any(q.get('kind') in ['ingress', 'clsact'] for q in qdiscs):
+                rc_cmd(['tc', 'qdisc', 'del', 'dev', source_if, 'ingress'])
         else:
             # keep the QoS qdiscs and filters, only remove our own redirect filter
             self._popen(f'tc filter del dev {source_if} parent ffff: pref 65000 2>/dev/null')
@@ -1968,6 +2043,10 @@ class Interface(Control):
 
             eapol_action='reload-or-restart'
 
+        # without its configuration file the supplicant was never started
+        elif not os.path.isfile(wpa_supplicant_conf):
+            return None
+
         # start/stop WPA supplicant service
         self._cmdl(['systemctl', eapol_action, f'wpa_supplicant-wired@{self.ifname}'])
 
@@ -1981,7 +2060,15 @@ class Interface(Control):
         get_config_dict(). It's main intention is to consolidate the scattered
         interface setup code and provide a single point of entry when working
         on any interface. """
+        self._link_cache_enabled = True
+        try:
+            return self._update(config)
+        finally:
+            self._link_cache_enabled = False
+            self._link_cache = None
+            self._raw_table_cache = None
 
+    def _update(self, config):
         if self.debug:
             import pprint
             pprint.pprint(config)
@@ -2055,13 +2142,13 @@ class Interface(Control):
         vrf_changed = False
         if 'is_bond_member' in config:
             bond_if = next(iter(config['is_bond_member']))
-            tmp = get_interface_config(config['ifname'])
+            tmp = self._link_config()
             if 'master' in tmp and tmp['master'] != bond_if:
                 vrf_changed = self.set_vrf('')
 
         elif 'is_bridge_member' in config:
             bridge_if = next(iter(config['is_bridge_member']))
-            tmp = get_interface_config(config['ifname'])
+            tmp = self._link_config()
             if 'master' in tmp and tmp['master'] != bridge_if:
                 vrf_changed = self.set_vrf('')
         else:

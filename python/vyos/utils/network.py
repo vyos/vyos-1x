@@ -245,7 +245,14 @@ def get_interface_namespace(interface: str):
     """
        Returns which netns the interface belongs to
     """
-    # Bail out early if netns does not exist
+    from os import listdir
+
+    # Bail out early if netns does not exist - 'ip netns ls' lists /run/netns
+    try:
+        if not listdir('/run/netns'):
+            return None
+    except FileNotFoundError:
+        return None
     tmp = cmdl(['ip', '--json', 'netns', 'ls'])
     if not tmp:
         return None
