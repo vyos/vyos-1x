@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+#
+# Copyright (C) VyOS Inc.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License version 2 or later as
+# published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+#
+# T9801: ip6gretap and ip6erspan tunnels ignored "parameters ipv6" and took the
+# hop limit and traffic class from "parameters ip ttl" and "tos". Move these
+# values to "parameters ipv6 hoplimit" and "tclass" so they stay in effect.
+
+from vyos.configtree import ConfigTree
+
+base = ['interfaces', 'tunnel']
+
+def migrate(config: ConfigTree) -> None:
+    if not config.exists(base):
+        return
+
+    for tunnel in config.list_nodes(base):
+        encap_path = base + [tunnel, 'encapsulation']
+        if not config.exists(encap_path):
+            continue
+        if config.return_value(encap_path) not in ['ip6gretap', 'ip6erspan']:
+            continue
+
+        ip_path = base + [tunnel, 'parameters', 'ip']
+        for ip_option, ipv6_option in [('ttl', 'hoplimit'), ('tos', 'tclass')]:
+            if not config.exists(ip_path + [ip_option]):
+                continue
+            tmp = config.return_value(ip_path + [ip_option])
+            config.set(base + [tunnel, 'parameters', 'ipv6', ipv6_option], value=tmp)
+            config.delete(ip_path + [ip_option])
+
+        if config.exists(ip_path) and not config.list_nodes(ip_path):
+            config.delete(ip_path)

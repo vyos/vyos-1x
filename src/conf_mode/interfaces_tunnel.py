@@ -287,7 +287,13 @@ def verify(tunnel):
     if dict_search('parameters.ip.no_pmtu_discovery', tunnel) != None:
         if dict_search('parameters.ip.ttl', tunnel) != '0':
             raise ConfigError('Disabled PMTU requires TTL set to "0"!')
-        if tunnel['encapsulation'] in ['ipip6', 'ip6ip6', 'ip6gre']:
+        if tunnel['encapsulation'] in [
+            'ipip6',
+            'ip6ip6',
+            'ip6gre',
+            'ip6gretap',
+            'ip6erspan',
+        ]:
             raise ConfigError('Cannot disable PMTU discovery for given encapsulation')
 
     if dict_search('parameters.ip.ignore_df', tunnel) != None:
