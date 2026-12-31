@@ -134,9 +134,9 @@ class TestLoadBalancingWan(VyOSUnitTestSHIM.TestCase):
         return out.splitlines()[-1] if rc == 0 and out else None
 
     @staticmethod
-    def lab_count_echo_requests(isp_count):
-        """ Return how many ICMP echo requests every ISP received since the
-        counters were added """
+    def lab_count_packets(isp_count):
+        """ Return how many packets the counter of every ISP matched since
+        the counters were added """
         counts = []
         for index in range(1, isp_count + 1):
             rc, out = rc_cmd(f'sudo ip netns exec wlb-isp{index} nft list table ip lab')
@@ -144,12 +144,12 @@ class TestLoadBalancingWan(VyOSUnitTestSHIM.TestCase):
         return counts
 
     @staticmethod
-    def lab_add_echo_counters(isp_count):
+    def lab_add_counters(isp_count, rule):
         for index in range(1, isp_count + 1):
             ns = f'wlb-isp{index}'
             cmd_in_netns(ns, 'nft add table ip lab')
             cmd_in_netns(ns, "nft add chain ip lab c '{ type filter hook input priority 0; }'")
-            cmd_in_netns(ns, 'nft add rule ip lab c icmp type echo-request counter')
+            cmd_in_netns(ns, f'nft add rule ip lab c {rule}')
 
     def lab_wait_status(self, expected, timeout=30):
         found, last = self.wait_for_result(wlb_status, expected, timeout=timeout)
@@ -294,7 +294,7 @@ class TestLoadBalancingWan(VyOSUnitTestSHIM.TestCase):
         mangle_prerouting = """table ip vyos_wanloadbalance {
 	chain wlb_mangle_prerouting {
 		type filter hook prerouting priority mangle; policy accept;
-		iifname "veth3" ip saddr 198.51.100.0/24 ct state new counter numgen random mod 11 vmap { 0 : jump wlb_mangle_isp_veth1, 1-10 : jump wlb_mangle_isp_veth2 }
+		iifname "veth3" ip saddr 198.51.100.0/24 ct state new ct status ! confirmed counter numgen random mod 11 vmap { 0 : jump wlb_mangle_isp_veth1, 1-10 : jump wlb_mangle_isp_veth2 }
 		iifname "veth3" ip saddr 198.51.100.0/24 counter meta mark set ct mark
 	}
 }"""
@@ -368,7 +368,7 @@ class TestLoadBalancingWan(VyOSUnitTestSHIM.TestCase):
         mangle_prerouting_limit = """table ip vyos_wanloadbalance {
 	chain wlb_mangle_prerouting {
 		type filter hook prerouting priority mangle; policy accept;
-		iifname "veth3" ip saddr 198.51.100.0/24 ct state new limit rate 10/second burst 10 packets counter numgen random mod 11 vmap { 0 : jump wlb_mangle_isp_veth1, 1-10 : jump wlb_mangle_isp_veth2 }
+		iifname "veth3" ip saddr 198.51.100.0/24 ct state new ct status ! confirmed limit rate 10/second burst 10 packets counter numgen random mod 11 vmap { 0 : jump wlb_mangle_isp_veth1, 1-10 : jump wlb_mangle_isp_veth2 }
 		iifname "veth3" ip saddr 198.51.100.0/24 counter meta mark set ct mark
 	}
 }"""
@@ -845,10 +845,37 @@ printf 'WLB_INTERFACE_NAME=%s WLB_SCRIPT_IFACE=%s\\n' \\
         self.assertNotIn('ct state new', out)
 
         # one ICMP flow - per packet, both ISPs see some of its requests
-        self.lab_add_echo_counters(len(isps))
+        self.lab_add_counters(len(isps), 'icmp type echo-request counter')
         cmd_in_netns('wlb-lan', f'ping -c 20 -i 0.05 -W 1 {lab_target}')
-        counts = self.lab_count_echo_requests(len(isps))
+        counts = self.lab_count_packets(len(isps))
         self.assertTrue(all(counts), msg=f'echo requests per ISP: {counts}')
+
+    def test_per_flow_before_reply(self):
+        # conntrack classifies packets as NEW until the first reply, every
+        # one of them selected an ISP again while SNAT kept the first address
+        isps = ['eth231', 'eth232']
+        self.lab_setup('eth230', isps)
+        for index, ifname in enumerate(isps, start=1):
+            self.lab_health(ifname, index)
+            self.cli_set(base_path + ['wan', 'rule', '10', 'interface', ifname])
+        self.cli_set(base_path + ['wan', 'rule', '10', 'inbound-interface', 'eth230'])
+        self.cli_commit()
+
+        self.lab_wait_status({'eth231': 'ACTIVE', 'eth232': 'ACTIVE'})
+        found, out = self.wait_for_result(lambda: wlb_chain('wlb_mangle_prerouting'),
+                                          lambda out: 'numgen random' in out, timeout=15)
+        self.assertTrue(found, msg=out)
+
+        # one UDP flow the ISPs drop silently, so it never sees a reply
+        self.lab_add_counters(len(isps), 'udp dport 9 counter drop')
+        sender = ("import socket, time; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
+                  "s.bind(('10.250.0.2', 40000)); "
+                  f"[(s.sendto(b'wlb', ('{lab_target}', 9)), time.sleep(0.01)) for _ in range(20)]")
+        cmd_in_netns('wlb-lan', f'python3 -c "{sender}"')
+        _, counts = self.wait_for_result(lambda: self.lab_count_packets(len(isps)),
+                                         lambda counts: sum(counts) == 20, timeout=5)
+        self.assertEqual(sorted(counts), [0, 20], msg=f'datagrams per ISP: {counts}')
+
     def test_limit_threshold_above(self):
         # the threshold was ignored, "above" behaved like "below"
         isps = ['eth231', 'eth232']
