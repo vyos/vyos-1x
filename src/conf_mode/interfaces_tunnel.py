@@ -90,6 +90,31 @@ def tunnel_identity(conf):
     return TunnelIdentity(local, remote, source_interface, key)
 
 
+def tunnel_endpoints_differ(tunnel, kernel):
+    """
+    The Kernel binds a tunnel to the ifindex of its source-interface, which
+    changes when that interface is re-created, and a failed commit can leave
+    another source-address or remote behind. Only configured values are
+    compared, as "ip tunnel change" keeps any value it is not handed.
+    """
+    info = dict_search('linkinfo.info_data', kernel) or {}
+    # a vanished ifindex reads "if<index>"
+    if 'source_interface' in tunnel:
+        if info.get('link') != tunnel['source_interface']:
+            return True
+    for cli_key, kernel_key in [('source_address', 'local'), ('remote', 'remote')]:
+        if cli_key not in tunnel:
+            continue
+        address = ipaddress.ip_address(tunnel[cli_key])
+        current = info.get(kernel_key, 'any')
+        if current == 'any':
+            if not address.is_unspecified:
+                return True
+        elif ipaddress.ip_address(current) != address:
+            return True
+    return False
+
+
 def get_config(config=None):
     """
     Retrieve CLI config as dictionary. Dictionary can never be empty, as at least
@@ -105,6 +130,25 @@ def get_config(config=None):
     if 'deleted' not in tunnel:
         tmp = is_node_changed(conf, base + [ifname, 'encapsulation'])
         if tmp: tunnel.update({'encapsulation_changed': {}})
+
+        # Changing an ipip6 or ip6ip6 tunnel makes the Kernel recalculate its
+        # MTU, so only change the tunnel when one of its options was changed
+        for cli_option in [
+            'source-address',
+            'source-interface',
+            'remote',
+            'parameters',
+        ]:
+            if is_node_changed(conf, base + [ifname, cli_option]):
+                tunnel.update({'options_changed': {}})
+                break
+
+        # "ip tunnel change" keeps any endpoint it is not handed, a removed
+        # one is only cleared by re-creating the tunnel
+        for cli_option in ['source-address', 'source-interface', 'remote']:
+            if (is_node_changed(conf, base + [ifname, cli_option]) and
+                cli_option.replace('-', '_') not in tunnel):
+                tunnel.update({'endpoint_removed': {}})
 
         tmp = is_node_changed(conf, base + [ifname, 'parameters', 'ip', 'key'])
         if tmp: tunnel.update({'key_changed': {}})
@@ -315,7 +359,7 @@ def apply(tunnel):
 
     if ('deleted' in tunnel or 'encapsulation_changed' in tunnel or encap in
         ['gretap', 'ip6gretap', 'erspan', 'ip6erspan'] or remote in ['any'] or
-        'key_changed' in tunnel):
+        'key_changed' in tunnel or 'endpoint_removed' in tunnel):
         if interface_exists(interface):
             tmp = Interface(interface)
             tmp.remove()
@@ -323,6 +367,8 @@ def apply(tunnel):
             # run the dependents and return
             call_dependents()
             return None
+    elif tmp and tunnel_endpoints_differ(tunnel, tmp):
+        tunnel.update({'options_changed': {}})
 
     tun = TunnelIf(**tunnel)
     tun.update(tunnel)

@@ -14,13 +14,19 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+import re
 import unittest
+
+from subprocess import Popen
+from tempfile import NamedTemporaryFile
 
 from base_interfaces_test import BasicInterfaceTest
 from base_vyostest_shim import VyOSUnitTestSHIM
 
 from vyos.configsession import ConfigSessionError
+from vyos.utils.file import read_file
 from vyos.utils.network import get_interface_config
+from vyos.utils.process import rc_cmd
 from vyos.template import inc_ip
 
 remote_ip4 = '192.0.2.100'
@@ -735,6 +741,130 @@ class TunnelInterfaceTest(BasicInterfaceTest.TestCase):
                 self.cli_commit()
         self.cli_set(self._base_path + [interface, 'source-interface', 'eth0'])
         self.cli_commit()
+
+    def test_ipv6_tunnel_mtu_kept(self):
+        # Changing an ipip6 or ip6ip6 tunnel makes the Kernel recalculate its
+        # MTU from the route to the remote, a commit which does not change
+        # any tunnel option must leave the MTU alone
+        interface = 'tun1080'
+        # the Kernel only recalculates the MTU if there is a route to remote
+        self.cli_set(
+            ['interfaces', 'dummy', source_if2, 'address', '2001:db8::fffe/64']
+        )
+
+        # the source-interface the Kernel holds is compared on every commit
+        for source_interface in [None, source_if2]:
+            for encapsulation in ['ipip6', 'ip6ip6']:
+                base = self._base_path + [interface]
+                self.cli_set(base + ['encapsulation', encapsulation])
+                self.cli_set(base + ['source-address', self.local_v6])
+                self.cli_set(base + ['remote', remote_ip6])
+                if source_interface:
+                    self.cli_set(base + ['source-interface', source_interface])
+                self.cli_commit()
+
+                description = f'{encapsulation} {source_interface}'
+                with NamedTemporaryFile() as output:
+                    monitor = Popen(
+                        ['ip', '-d', '-o', 'monitor', 'link', 'dev', interface],
+                        stdout=output,
+                    )
+                    try:
+                        # the monitor listens once it reports a link message
+                        def poke():
+                            rc_cmd(f'sudo ip link set dev {interface} group 0')
+                            return read_file(output.name)
+
+                        listening, _ = self.wait_for_result(
+                            poke, lambda tmp: tmp != '', pause=0.1
+                        )
+                        self.assertTrue(listening)
+
+                        self.cli_set(base + ['description', description])
+                        self.cli_commit()
+
+                        # the description is applied after the tunnel options
+                        done, messages = self.wait_for_result(
+                            lambda: read_file(output.name),
+                            lambda tmp: f'alias {description}' in tmp,
+                        )
+                        self.assertTrue(done, messages)
+                    finally:
+                        monitor.terminate()
+                        monitor.wait()
+
+                # all link messages sent during the commit carry the configured MTU
+                self.assertEqual({str(mtu)}, set(re.findall(r' mtu (\d+) ', messages)))
+
+        self.cli_delete(['interfaces', 'dummy', source_if2, 'address'])
+
+    def test_tunnel_endpoints_restored(self):
+        # A commit which leaves the tunnel options alone still restores the
+        # source-interface, source-address and remote held by the Kernel, e.g.
+        # after the source-interface was re-created with another ifindex
+        interface = 'tun1090'
+        base = self._base_path + [interface]
+        for encapsulation, local, remote, other_local, other_remote in [
+            ('gre', self.local_v4, remote_ip4, '192.0.2.98', '192.0.2.99'),
+            ('ip6ip6', self.local_v6, remote_ip6, '2001:db8::98', '2001:db8::99'),
+        ]:
+            self.cli_set(base + ['encapsulation', encapsulation])
+            self.cli_set(base + ['source-address', local])
+            self.cli_set(base + ['source-interface', source_if])
+            self.cli_set(base + ['remote', remote])
+            self.cli_commit()
+
+            rc, out = rc_cmd(
+                f'sudo ip tunnel change {interface} mode {encapsulation} '
+                f'local {other_local} remote {other_remote} dev {source_if2}'
+            )
+            self.assertEqual(0, rc, out)
+
+            self.cli_set(base + ['description', encapsulation])
+            self.cli_commit()
+
+            tmp = get_interface_config(interface)['linkinfo']['info_data']
+            self.assertEqual(local, tmp['local'])
+            self.assertEqual(remote, tmp['remote'])
+            self.assertEqual(source_if, tmp['link'])
+
+    def test_tunnel_endpoints_removed(self):
+        # "ip tunnel change" keeps any endpoint it is not handed, an endpoint
+        # deleted from the CLI must still be gone from the Kernel
+        interface = 'tun1100'
+        base = self._base_path + [interface]
+        for encapsulation, local, remote in [
+            ('gre', self.local_v4, remote_ip4),
+            ('ip6ip6', self.local_v6, remote_ip6),
+        ]:
+            self.cli_set(base + ['encapsulation', encapsulation])
+            self.cli_set(base + ['source-address', local])
+            self.cli_set(base + ['source-interface', source_if])
+            self.cli_set(base + ['remote', remote])
+            self.cli_commit()
+
+            self.cli_delete(base + ['source-interface'])
+            self.cli_commit()
+            tmp = get_interface_config(interface)['linkinfo']['info_data']
+            self.assertNotIn('link', tmp)
+            self.assertEqual(local, tmp['local'])
+
+            self.cli_set(base + ['source-interface', source_if])
+            self.cli_delete(base + ['source-address'])
+            self.cli_commit()
+            tmp = get_interface_config(interface)['linkinfo']['info_data']
+            self.assertEqual(source_if, tmp['link'])
+            self.assertEqual('any', tmp['local'])
+
+            # only GRE accepts a tunnel without remote
+            if encapsulation == 'gre':
+                self.cli_delete(base + ['remote'])
+                self.cli_commit()
+                tmp = get_interface_config(interface)['linkinfo']['info_data']
+                self.assertEqual('any', tmp['remote'])
+
+            self.cli_delete(base)
+            self.cli_commit()
 
 if __name__ == '__main__':
     unittest.main(verbosity=2, failfast=VyOSUnitTestSHIM.TestCase.debug_on())
