@@ -21,6 +21,7 @@ from base_vyostest_shim import VyOSUnitTestSHIM
 
 HTTPS_PATH = ['service', 'https']
 SYNC_PATH = ['service', 'config-sync']
+DHCP_PATH = ['service', 'dhcp-server']
 
 ADDRESS = '127.0.0.1'
 KEY = 'id_key'
@@ -32,28 +33,33 @@ class TestConfigSyncWithHTTPS(VyOSUnitTestSHIM.TestCase):
         super().setUpClass()
         cls.cli_delete(cls, HTTPS_PATH)
         cls.cli_delete(cls, SYNC_PATH)
+        cls.cli_delete(cls, DHCP_PATH)
 
     def tearDown(self):
         self.cli_delete(HTTPS_PATH)
         self.cli_delete(SYNC_PATH)
 
+        self.cli_delete(DHCP_PATH)
         self.cli_delete(['interfaces', 'dummy'])
         self.cli_delete(['system', 'time-zone'])
 
         self.cli_commit()
         super().tearDown()
 
-    def _configure_r1_config_sync(self):
+    def _configure_r1_config_sync(self, sections=None):
         """
         Simulates R1: config-sync client
         """
+        if sections is None:
+            sections = [['interfaces', 'dummy'], ['system', 'time-zone']]
+
         self.cli_set(SYNC_PATH + ['mode', 'load'])
         self.cli_set(SYNC_PATH + ['secondary', 'address', ADDRESS])
         self.cli_set(SYNC_PATH + ['secondary', 'key', KEY])
         self.cli_set(SYNC_PATH + ['secondary', 'port', '443'])
 
-        self.cli_set(SYNC_PATH + ['section', 'interfaces', 'dummy'])
-        self.cli_set(SYNC_PATH + ['section', 'system', 'time-zone'])
+        for section in sections:
+            self.cli_set(SYNC_PATH + ['section'] + section)
 
         self.cli_commit()
 
@@ -172,6 +178,55 @@ class TestConfigSyncWithHTTPS(VyOSUnitTestSHIM.TestCase):
             ]
         )
         self.assertTrue(output.strip() == '' or 'No changes' in output)
+
+    def test_show_diff_dhcp_server_high_availability_excluded(self):
+        """
+        Validate: service dhcp-server high-availability is excluded from
+        config-sync diff, while shared-network changes are reported.
+        """
+        shared_net = DHCP_PATH + ['shared-network-name', 'SYNC']
+        pool = shared_net + ['subnet', '192.0.2.0/24']
+        ha_path = DHCP_PATH + ['high-availability']
+
+        self._configure_r2_https_api()
+
+        self.cli_set(['interfaces', 'dummy', 'dum0', 'address', '192.0.2.1/24'])
+        self.cli_set(pool + ['subnet-id', '1'])
+        self.cli_set(pool + ['option', 'default-router', '192.0.2.1'])
+        self.cli_set(pool + ['range', '0', 'start', '192.0.2.100'])
+        self.cli_set(pool + ['range', '0', 'stop', '192.0.2.200'])
+        # high-availability name is the name of the peer
+        self.cli_set(ha_path + ['name', 'dhcp-secondary'])
+        self.cli_set(ha_path + ['source-address', '192.0.2.1'])
+        self.cli_set(ha_path + ['remote', '192.0.2.2'])
+        self.cli_set(ha_path + ['status', 'primary'])
+        self.cli_commit()
+
+        self._configure_r1_config_sync(sections=[['service', 'dhcp-server']])
+
+        # candidate changes: one node-local, one to be synchronized
+        self.cli_set(ha_path + ['status', 'secondary'])
+        self.cli_set(pool + ['option', 'domain-name', 'vyos.net'])
+
+        output = self.op_mode(
+            [
+                'show',
+                'configuration',
+                'secondary',
+                'sync',
+                'commands',
+                'candidate',
+                'service',
+                'dhcp-server',
+            ]
+        )
+
+        self.assertIn(
+            'set service dhcp-server shared-network-name SYNC subnet 192.0.2.0/24 '
+            "option domain-name 'vyos.net'",
+            output,
+        )
+        self.assertNotIn('high-availability', output)
 
 
 if __name__ == '__main__':
