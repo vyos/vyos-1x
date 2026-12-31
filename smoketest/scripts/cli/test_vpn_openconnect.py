@@ -219,6 +219,7 @@ class TestVPNOpenConnect(VyOSUnitTestSHIM.TestCase):
         # authentication mode local password-otp
         self.assertIn(f'auth = "plain[passwd=/run/ocserv/ocpasswd,otp=/run/ocserv/users.oath]"', daemon_config)
         self.assertIn(f'listen-host = {listen_ip_no_cidr}', daemon_config)
+        self.assertNotIn('listen-host-is-dyndns', daemon_config)
         self.assertIn(f'ipv4-network = {v4_subnet}', daemon_config)
         self.assertIn(f'ipv6-network = {v6_prefix}', daemon_config)
         self.assertIn(f'ipv6-subnet-prefix = {v6_len}', daemon_config)
@@ -266,6 +267,25 @@ class TestVPNOpenConnect(VyOSUnitTestSHIM.TestCase):
         # Verify TLS string
         daemon_config = read_file(config_file)
         self.assertIn('tls-priorities = "NORMAL:%SERVER_PRECEDENCE:%COMPAT:-RSA:-VERS-SSL3.0:-ARCFOUR-128:-VERS-TLS1.0:-VERS-TLS1.1:-VERS-TLS1.2"', daemon_config)
+
+        # The reconnect hint must not change the listener address.
+        self.cli_set(base_path + ['listen-host-is-dyndns'])
+        self.cli_commit()
+        daemon_config = read_file(config_file)
+        self.assertIn('listen-host-is-dyndns = true', daemon_config)
+        self.assertIn(f'listen-host = {listen_ip_no_cidr}', daemon_config)
+
+        self.cli_delete(base_path + ['listen-address'])
+        self.cli_commit()
+        daemon_config = read_file(config_file)
+        self.assertIn('listen-host-is-dyndns = true', daemon_config)
+        self.assertIn('listen-host = 0.0.0.0', daemon_config)
+
+        self.cli_delete(base_path + ['listen-host-is-dyndns'])
+        self.cli_commit()
+        daemon_config = read_file(config_file)
+        self.assertNotIn('listen-host-is-dyndns', daemon_config)
+        self.assertIn('listen-host = 0.0.0.0', daemon_config)
 
     def test_ocserv_radius_accounting(self):
         auth_server = '192.0.2.10'

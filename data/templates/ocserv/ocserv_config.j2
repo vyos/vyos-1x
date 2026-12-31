@@ -3,6 +3,9 @@
 {% if listen_address is vyos_defined %}
 listen-host = {{ listen_address }}
 {% endif %}
+{% if listen_host_is_dyndns is vyos_defined %}
+listen-host-is-dyndns = true
+{% endif %}
 
 tcp-port = {{ listen_ports.tcp }}
 udp-port = {{ listen_ports.udp }}
