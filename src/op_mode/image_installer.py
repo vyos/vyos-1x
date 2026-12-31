@@ -598,10 +598,6 @@ def check_raid_install(disks_available: dict[str, int]) -> Union[str, None]:
     print('Creating RAID array')
     members = [disk.partition['root'] for disk in disks]
     raid_details: raid.RaidDetails = raid.raid_create(members)
-    # raid init stuff
-    print('Updating initramfs')
-    raid.update_initramfs()
-    # end init
     print('Creating filesystem on RAID array')
     disk.filesystem_create(raid_details.name, 'ext4')
 

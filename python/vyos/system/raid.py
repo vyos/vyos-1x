@@ -16,7 +16,6 @@
 """RAID related functions"""
 
 from pathlib import Path
-from shutil import copy
 from dataclasses import dataclass
 
 from vyos.utils.process import cmdl, run
@@ -77,15 +76,6 @@ def clear():
     command: str = 'mdadm --stop --scan'
     run(command)
 
-
-def update_initramfs() -> None:
-    """Update initramfs"""
-    mdadm_script = '/etc/initramfs-tools/scripts/local-top/mdadm'
-    copy('/usr/share/initramfs-tools/scripts/local-block/mdadm', mdadm_script)
-    p = Path(mdadm_script)
-    p.write_text(p.read_text().replace('$((COUNT + 1))', '20'))
-    command: list[str] = ['update-initramfs', '-u']
-    cmdl(command)
 
 def update_default(target_dir: str) -> None:
     """Update /etc/default/mdadm to start MD monitoring daemon at boot
