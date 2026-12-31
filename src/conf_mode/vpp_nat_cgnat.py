@@ -114,7 +114,8 @@ def get_config(config=None) -> dict:
         no_tag_node_value_mangle=True,
     )
 
-    if effective_config:
+    # Nothing changed: only add what VPP lost. Deleting a rule ends its sessions
+    if effective_config and config_changed:
         config.update({'effective': effective_config})
 
     # VPP interface membership data for member-conflict checks
