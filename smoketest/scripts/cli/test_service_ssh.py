@@ -135,6 +135,30 @@ wMMhc+2fdrzTR07Ctnmv339p/SY5wBruzNM9R1mzyEuuJDE6OkKBTI8kuQu6ypGv+bLqSSt
 wujcNqOI4Vz61HiOsRSTUa7tA5q4hBwFqq7FB8+N0Ylfa5A== vyos_tesca@vyos.net
 """
 
+# Public halves of throwaway CA keys, one for each non-RSA key type that
+# 'pki openssh <name> public type' accepts
+ca_key_types = {
+    'ecdsa-sha2-nistp256': (
+        'AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEXc2P4M8pzKLpZulL'
+        'kv4ioqv+CsvrprLGIo6L9nv/j/78u+dTLxXsJUUDMP0JXKEIEhfMMDaLXD+CDCR1EiMDo='
+    ),
+    'ecdsa-sha2-nistp384': (
+        'AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBDEfNp7QdOsuqwM5mp'
+        'i0LTMFXqI1C5t03JAbWkmGg0upUo1ssbsdSyJ60odrK5RDGrGEbBqdA0+6OxNW7yUEsl6z'
+        'A9JCpL1xkgwFgkRHjM2NaMX+uW5ArGVYKxNwQyHpTw=='
+    ),
+    'ecdsa-sha2-nistp521': (
+        'AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBAAwFzzxI41jYRaZDm'
+        'K60jhdFgHopzI5KlOeuvwK0grxDUpxMfNrx/qf2GHlvW1AwLdeXAUaVF8Bp87W6UzLlaOw'
+        '3gFvBPWFxpdC8/ORHYKVwbGs2qewByiiOYBsQlVy95V7Q3Qh1J4S3MkS0Pia5ZauskO3MQ'
+        'NKYL0Ruq5enzmDSoxVrQ=='
+    ),
+    'ssh-ed25519': (
+        'AAAAC3NzaC1lZDI1NTE5AAAAIC5NHCJDi+GqGPHQlJq952PbpUvQ/qLDzwYFMa+SZhfR'
+    ),
+}
+
+
 class TestServiceSSH(VyOSUnitTestSHIM.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -491,6 +515,34 @@ class TestServiceSSH(VyOSUnitTestSHIM.TestCase):
         authorize_principals_file_config = get_config_value('AuthorizedPrincipalsFile')
         self.assertNotIn('none', authorize_principals_file_config)
         self.assertFalse(os.path.exists(f'/home/{test_user}/.ssh/authorized_principals'))
+
+    def test_ssh_trusted_user_ca_key_types(self):
+        ca_cert_name = 'test_ca_key_types'
+        ca_base = pki_path + ['openssh', ca_cert_name, 'public']
+
+        for index, (key_type, key_data) in enumerate(ca_key_types.items()):
+            if index > 0:
+                # Changing only the PKI key does not re-run service ssh, so
+                # drop the reference and set it again below to rewrite the file
+                self.cli_delete(trusted_user_ca_path)
+                self.cli_commit()
+
+            self.cli_set(ca_base + ['key', key_data])
+            self.cli_set(ca_base + ['type', key_type])
+            self.cli_set(trusted_user_ca_path, value=ca_cert_name)
+            self.cli_commit()
+
+            trusted_user_ca_config = get_config_value('TrustedUserCAKeys')
+            self.assertIn(trusted_user_ca, trusted_user_ca_config)
+
+            ca_key_contents = read_file(trusted_user_ca).strip()
+            self.assertEqual(f'{key_type} {key_data}', ca_key_contents)
+
+        self.cli_delete(trusted_user_ca_path)
+        self.cli_delete(['pki', 'openssh', ca_cert_name])
+        self.cli_commit()
+
+        self.assertFalse(os.path.exists(trusted_user_ca))
 
     def test_ssh_fido(self):
         # Order does matter for this test because of how the template
