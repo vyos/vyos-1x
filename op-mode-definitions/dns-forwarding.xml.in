@@ -56,6 +56,40 @@
                 </properties>
                 <command>${vyos_op_scripts_dir}/dns.py show_forwarding_statistics</command>
               </leafNode>
+              <node name="filtering">
+                <properties>
+                  <help>Show DNS Response Policy Zone (RPZ) filtering</help>
+                </properties>
+                <children>
+                  <leafNode name="sources">
+                    <properties>
+                      <help>Show supported RPZ feed format and HTTPS requirements</help>
+                    </properties>
+                    <command>${vyos_op_scripts_dir}/dns_filtering.py show_sources</command>
+                  </leafNode>
+                  <leafNode name="lists">
+                    <properties>
+                      <help>Show configured RPZ feeds and their activation status</help>
+                    </properties>
+                    <command>sudo ${vyos_op_scripts_dir}/dns_filtering.py show_lists</command>
+                  </leafNode>
+                  <tagNode name="list">
+                    <properties>
+                      <help>Show refresh and activation details for one RPZ feed</help>
+                      <completionHelp>
+                        <script>${vyos_completion_dir}/list_dns_filtering.py</script>
+                      </completionHelp>
+                    </properties>
+                    <command>sudo ${vyos_op_scripts_dir}/dns_filtering.py show_list --name="$6"</command>
+                  </tagNode>
+                  <leafNode name="statistics">
+                    <properties>
+                      <help>Show DNS filtering policy statistics</help>
+                    </properties>
+                    <command>sudo ${vyos_op_scripts_dir}/dns_filtering.py show_statistics</command>
+                  </leafNode>
+                </children>
+              </node>
             </children>
           </node>
         </children>
@@ -103,6 +137,40 @@
                   <help>Reset DNS Forwarding cache for all domains</help>
                 </properties>
               </leafNode>
+            </children>
+          </node>
+        </children>
+      </node>
+    </children>
+  </node>
+  <node name="update">
+    <children>
+      <node name="dns">
+        <properties>
+          <help>Update DNS service data</help>
+        </properties>
+        <children>
+          <node name="forwarding">
+            <properties>
+              <help>Update DNS forwarding data</help>
+            </properties>
+            <children>
+              <node name="filtering">
+                <properties>
+                  <help>Queue a refresh of a configured HTTPS RPZ feed</help>
+                </properties>
+                <children>
+                  <tagNode name="list">
+                    <properties>
+                      <help>Queue an asynchronous RPZ feed refresh; see 'show dns forwarding filtering list'</help>
+                      <completionHelp>
+                        <script>${vyos_completion_dir}/list_dns_filtering.py</script>
+                      </completionHelp>
+                    </properties>
+                    <command>sudo ${vyos_op_scripts_dir}/dns_filtering.py queue-list --name="$6"</command>
+                  </tagNode>
+                </children>
+              </node>
             </children>
           </node>
         </children>

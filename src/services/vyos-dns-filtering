@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+#
+# Copyright VyOS maintainers and contributors <maintainers@vyos.io>
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License version 2 or later as
+# published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
+import json
+import logging
+import sys
+
+from vyos import dns_filtering
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
+    try:
+        result = dns_filtering.run_worker()
+    except (OSError, dns_filtering.FilteringError) as error:
+        logging.error('DNS filtering worker failed: %s', dns_filtering._safe_error_text(error))
+        return 1
+    if result['status'].endswith('failed'):
+        logging.error('DNS filtering update: %s',
+                      json.dumps(result, sort_keys=True, separators=(',', ':')))
+        return 1
+    if result['status'] == 'resolver-unavailable':
+        logging.warning('DNS filtering refresh deferred: PowerDNS Recursor is not ready')
+    elif result['status'] in ('active', 'unchanged', 'reconciled'):
+        logging.info('DNS filtering update: %s',
+                     json.dumps(result, sort_keys=True, separators=(',', ':')))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

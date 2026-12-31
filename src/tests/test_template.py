@@ -12,6 +12,10 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+import os
+import tempfile
+from pathlib import Path
+
 import vyos.template
 
 from vyos.utils.network import interface_exists
@@ -29,6 +33,29 @@ class TestVyOSTemplate(TestCase):
             else:
                 self.assertFalse(vyos.template.is_interface(interface))
         self.assertFalse(vyos.template.is_interface('non-existent'))
+
+    def test_render_atomic_preserves_mode_and_existing_file_on_render_error(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            template = root / 'template.j2'
+            template.write_text('{{ value }}')
+            destination = root / 'output'
+            destination.write_text('previous\n')
+            destination.chmod(0o640)
+
+            vyos.template.render_atomic(
+                str(destination), template.name, {'value': 'updated'}, location=temporary
+            )
+
+            self.assertEqual(destination.read_text(), 'updated\n')
+            self.assertEqual(os.stat(destination).st_mode & 0o777, 0o640)
+
+            with self.assertRaises(ZeroDivisionError):
+                vyos.template.render_atomic(
+                    str(destination), template.name, {'value': 'broken'},
+                    formatter=lambda _: 1 / 0, location=temporary
+                )
+            self.assertEqual(destination.read_text(), 'updated\n')
 
     def test_is_ip(self):
         self.assertTrue(vyos.template.is_ip('192.0.2.1'))

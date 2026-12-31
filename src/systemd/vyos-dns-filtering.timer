@@ -1,0 +1,12 @@
+[Unit]
+Description=Schedule DNS response policy zone updates
+After=vyos-router.service
+
+[Timer]
+OnActiveSec=1s
+OnUnitInactiveSec=30s
+AccuracySec=1s
+Unit=vyos-dns-filtering.service
+
+[Install]
+WantedBy=timers.target
