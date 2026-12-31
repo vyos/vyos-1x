@@ -136,8 +136,6 @@ def cli_ethernet_with_vifs_ifaces(
     Returns:
         list[str]: list of interfaces
     """
-    from vyos.configdict import get_interface_dict
-
     effective_mode: bool = True if mode == 'running' else False
 
     # Read a config
@@ -158,8 +156,12 @@ def cli_ethernet_with_vifs_ifaces(
     # Add Ethernet interfaces with VIFs
     for iface in parent_ifaces:
         ifaces.append(iface)
-        _, iface_config = get_interface_dict(
-            config_instance, ['interfaces', 'ethernet'], ifname=iface
+        iface_config = config_instance.get_config_dict(
+            ['interfaces', 'ethernet', iface],
+            key_mangling=('-', '_'),
+            effective=effective_mode,
+            get_first_key=True,
+            no_tag_node_value_mangle=True,
         )
         ifaces.extend([f'{iface}.{vif}' for vif in iface_config.get('vif', {})])
         ifaces.extend([f'{iface}.{vif_s}' for vif_s in iface_config.get('vif_s', {})])

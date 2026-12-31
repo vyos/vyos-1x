@@ -15,6 +15,7 @@
 # 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 from pathlib import Path
+from subprocess import CalledProcessError
 
 from pyroute2.iproute import IPRoute
 
@@ -468,6 +469,7 @@ def get_config(config=None):
             eth_ifaces_persist[iface]['dev_id'] = control_host.get_dev_id(iface)
             eth_ifaces_persist[iface]['pci_id'] = control_host.get_pci_id(iface)
             eth_ifaces_persist[iface]['channels'] = control_host.get_eth_channels(iface)
+            eth_ifaces_persist[iface]['mac'] = control_host.get_eth_mac(iface)
 
     # Return to config dictionary
     config['persist_config'] = eth_ifaces_persist
@@ -1068,6 +1070,22 @@ def apply(config):
                         original_driver = config['persist_config'][iface][
                             'original_driver'
                         ]
+                        # The kernel must not receive traffic on the VF of a NIC
+                        # that VPP uses. Before the driver override: only
+                        # hv_netvsc switches the data path back
+                        if original_driver == 'hv_netvsc':
+                            mac = config['persist_config'][iface]['mac']
+                            vf = control_host.get_hv_vf(mac)
+                            if vf:
+                                try:
+                                    control_host.set_status(
+                                        vf['ifname'], 'down', check=True
+                                    )
+                                except CalledProcessError:
+                                    # Azure can remove the VF at any time: without
+                                    # it, no traffic can bypass VPP
+                                    if control_host.get_hv_vf(mac):
+                                        raise
                         effective_ifaces = (
                             config.get('effective', {})
                             .get('settings', {})
