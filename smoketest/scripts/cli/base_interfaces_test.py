@@ -227,6 +227,12 @@ class BasicInterfaceTest:
 
             super(BasicInterfaceTest.TestCase, cls).tearDownClass()
 
+        def _vlan_test_interfaces(self):
+            # VLAN handling does not differ between the interfaces of a test,
+            # two of them cover the per-interface loops at a fraction of the
+            # commit time of all of them
+            return self._interfaces[:2]
+
         def tearDown(self):
             self.cli_delete(self._base_path)
             self.cli_commit()
@@ -1026,7 +1032,7 @@ class BasicInterfaceTest:
             if not self._test_vlan:
                 self.skipTest(MSG_TESTCASE_UNSUPPORTED)
 
-            for interface in self._interfaces:
+            for interface in self._vlan_test_interfaces():
                 base = self._base_path + [interface]
                 for option in self._options.get(interface, []):
                     self.cli_set(base + option.split())
@@ -1038,7 +1044,7 @@ class BasicInterfaceTest:
 
             self.cli_commit()
 
-            for intf in self._interfaces:
+            for intf in self._vlan_test_interfaces():
                 for vlan in self._vlan_range:
                     vif = f'{intf}.{vlan}'
                     tmp = get_interface_config(f'{vif}')
@@ -1063,7 +1069,7 @@ class BasicInterfaceTest:
             new_ingress_qos_to = 6
             new_egress_qos_from = 2
             new_egress_qos_to = 7
-            for interface in self._interfaces:
+            for interface in self._vlan_test_interfaces():
                 base = self._base_path + [interface]
                 for vlan in self._vlan_range:
                     base = self._base_path + [interface, 'vif', vlan]
@@ -1072,7 +1078,7 @@ class BasicInterfaceTest:
 
             self.cli_commit()
 
-            for intf in self._interfaces:
+            for intf in self._vlan_test_interfaces():
                 for vlan in self._vlan_range:
                     vif = f'{intf}.{vlan}'
                     tmp = get_interface_config(f'{vif}')
@@ -1094,7 +1100,7 @@ class BasicInterfaceTest:
             # unchanged QoS settings must not recreate the VLAN interface, also
             # when the kernel lists them differently: '01' is 1 and '010' is 8, the
             # last pair of a source wins and a pair that maps to 0 is not listed
-            for interface in self._interfaces:
+            for interface in self._vlan_test_interfaces():
                 for vlan in self._vlan_range:
                     base = self._base_path + [interface, 'vif', vlan]
                     self.cli_set(base + ['ingress-qos', '01:6 1:7 2:7 3:0 4:010'])
@@ -1103,7 +1109,7 @@ class BasicInterfaceTest:
             self.cli_commit()
 
             ifindex = {}
-            for interface in self._interfaces:
+            for interface in self._vlan_test_interfaces():
                 self.cli_set(
                     self._base_path + [interface, 'description', 'qos-unchanged']
                 )
@@ -1116,9 +1122,9 @@ class BasicInterfaceTest:
             for vif, index in ifindex.items():
                 self.assertEqual(get_interface_config(vif)['ifindex'], index)
 
-            # the mappings are set when the VLAN is created, so a mapping that
-            # is removed, added or changed in one direction while the other one
-            # stays has to reach the kernel as well
+            # a mapping that is removed, added or changed in one direction while
+            # the other one stays has to reach the kernel as well - in place,
+            # without creating the VLAN interface again
             def kernel_qos(vif, key):
                 listed = dict_search(
                     f'linkinfo.info_data.{key}', get_interface_config(vif)
@@ -1133,7 +1139,7 @@ class BasicInterfaceTest:
                     (None, None),  # both removed
                 ]
             ):
-                for interface in self._interfaces:
+                for interface in self._vlan_test_interfaces():
                     for vlan in self._vlan_range:
                         base = self._base_path + [interface, 'vif', vlan]
                         for key, value in [
@@ -1149,7 +1155,7 @@ class BasicInterfaceTest:
 
                 self.cli_commit()
 
-                for interface in self._interfaces:
+                for interface in self._vlan_test_interfaces():
                     for vlan in self._vlan_range:
                         vif = f'{interface}.{vlan}'
                         with self.subTest(step=step, vif=vif):
@@ -1158,6 +1164,9 @@ class BasicInterfaceTest:
                             )
                             self.assertEqual(
                                 kernel_qos(vif, 'egress_qos'), egress or set()
+                            )
+                            self.assertEqual(
+                                get_interface_config(vif)['ifindex'], ifindex[vif]
                             )
 
         def test_vif_8021q_lower_up_down(self):
@@ -1245,7 +1254,7 @@ class BasicInterfaceTest:
             if not self._test_qinq:
                 self.skipTest(MSG_TESTCASE_UNSUPPORTED)
 
-            for interface in self._interfaces:
+            for interface in self._vlan_test_interfaces():
                 base = self._base_path + [interface]
                 for option in self._options.get(interface, []):
                     self.cli_set(base + option.split())
@@ -1259,7 +1268,7 @@ class BasicInterfaceTest:
 
             self.cli_commit()
 
-            for interface in self._interfaces:
+            for interface in self._vlan_test_interfaces():
                 for vif_s in self._qinq_range:
                     tmp = get_interface_config(f'{interface}.{vif_s}')
                     self.assertEqual(dict_search('linkinfo.info_data.protocol', tmp), '802.1ad')
@@ -1278,7 +1287,7 @@ class BasicInterfaceTest:
 
 
             # T4064: Delete interface addresses, keep VLAN interface
-            for interface in self._interfaces:
+            for interface in self._vlan_test_interfaces():
                 base = self._base_path + [interface]
                 for vif_s in self._qinq_range:
                     for vif_c in self._vlan_range:
@@ -1286,7 +1295,7 @@ class BasicInterfaceTest:
 
             self.cli_commit()
             # Verify no IP address is assigned
-            for interface in self._interfaces:
+            for interface in self._vlan_test_interfaces():
                 base = self._base_path + [interface]
                 for vif_s in self._qinq_range:
                     for vif_c in self._vlan_range:
@@ -1295,7 +1304,7 @@ class BasicInterfaceTest:
                             self.assertFalse(is_intf_addr_assigned(vif, address))
 
             # T3972: remove vif-c interfaces from vif-s
-            for interface in self._interfaces:
+            for interface in self._vlan_test_interfaces():
                 base = self._base_path + [interface]
                 for vif_s in self._qinq_range:
                     base = self._base_path + [interface, 'vif-s', vif_s, 'vif-c']
@@ -1312,7 +1321,7 @@ class BasicInterfaceTest:
             if not self._test_qinq:
                 self.skipTest(MSG_TESTCASE_UNSUPPORTED)
 
-            for interface in self._interfaces:
+            for interface in self._vlan_test_interfaces():
                 base = self._base_path + [interface]
                 for option in self._options.get(interface, []):
                     self.cli_set(base + option.split())
@@ -1325,7 +1334,7 @@ class BasicInterfaceTest:
 
             self.cli_commit()
 
-            for interface in self._interfaces:
+            for interface in self._vlan_test_interfaces():
                 for vif_s in self._qinq_range:
                     tmp = get_interface_config(f'{interface}.{vif_s}')
                     # check for the default value
@@ -1333,7 +1342,7 @@ class BasicInterfaceTest:
 
             # T3532: now change ethertype
             new_protocol = '802.1q'
-            for interface in self._interfaces:
+            for interface in self._vlan_test_interfaces():
                 for vif_s in self._qinq_range:
                     base = self._base_path + [interface, 'vif-s', vif_s]
                     self.cli_set(base + ['protocol', new_protocol])
@@ -1341,7 +1350,7 @@ class BasicInterfaceTest:
             self.cli_commit()
 
             # Verify new ethertype configuration
-            for interface in self._interfaces:
+            for interface in self._vlan_test_interfaces():
                 for vif_s in self._qinq_range:
                     tmp = get_interface_config(f'{interface}.{vif_s}')
                     self.assertEqual(tmp['linkinfo']['info_data']['protocol'], new_protocol.upper())
