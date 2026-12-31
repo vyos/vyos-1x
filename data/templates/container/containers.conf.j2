@@ -299,7 +299,7 @@ network_backend = "netavark"
 # this subnet will be created.
 # Must be a valid IPv4 CIDR prefix.
 #
-#default_subnet = "10.88.0.0/16"
+default_subnet = "{{ podman_default_subnet }}"
 
 # DefaultSubnetPools is a list of subnets and size which are used to
 # allocate subnets automatically for podman network create.
