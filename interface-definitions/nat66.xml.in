@@ -28,7 +28,7 @@
               #include <include/generic-disable-node.xml.i>
               #include <include/nat-exclude.xml.i>
               #include <include/firewall/log.xml.i>
-              #include <include/firewall/outbound-interface-no-group.xml.i>
+              #include <include/firewall/outbound-interface.xml.i>
               #include <include/nat/protocol.xml.i>
               <node name="destination">
                 <properties>
@@ -146,7 +146,7 @@
                   <valueless/>
                 </properties>
               </leafNode>
-              #include <include/firewall/inbound-interface-no-group.xml.i>
+              #include <include/firewall/inbound-interface.xml.i>
               #include <include/nat/protocol.xml.i>
               <node name="destination">
                 <properties>

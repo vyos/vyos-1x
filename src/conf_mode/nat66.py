@@ -21,6 +21,7 @@ from vyos.config import Config
 from vyos.configdep import set_dependents, call_dependents
 from vyos.template import render
 from vyos.utils.dict import dict_search
+from vyos.utils.dict import dict_search_args
 from vyos.utils.kernel import check_kmod
 from vyos.utils.kernel import verify_kmod
 from vyos.utils.network import interface_exists
@@ -80,6 +81,15 @@ def verify(nat):
                             interface_name = interface_name[1:]
                         if not interface_exists(interface_name):
                             Warning(f'Interface "{interface_name}" for source NAT66 rule "{rule}" does not exist!')
+                elif 'group' in config['outbound_interface']:
+                    group_name = config['outbound_interface']['group']
+                    if group_name[0] == '!':
+                        group_name = group_name[1:]
+                    group_obj = dict_search_args(nat['firewall_group'], 'interface_group', group_name)
+                    if group_obj is None:
+                        raise ConfigError(f'Invalid interface group "{group_name}" on source nat66 rule')
+                    if not group_obj:
+                        Warning(f'interface-group "{group_name}" has no members!')
 
             addr = dict_search('translation.address', config)
             if addr != None:
@@ -116,6 +126,15 @@ def verify(nat):
                             interface_name = interface_name[1:]
                         if not interface_exists(interface_name):
                             Warning(f'Interface "{interface_name}" for destination NAT66 rule "{rule}" does not exist!')
+                elif 'group' in config['inbound_interface']:
+                    group_name = config['inbound_interface']['group']
+                    if group_name[0] == '!':
+                        group_name = group_name[1:]
+                    group_obj = dict_search_args(nat['firewall_group'], 'interface_group', group_name)
+                    if group_obj is None:
+                        raise ConfigError(f'Invalid interface group "{group_name}" on destination nat66 rule')
+                    if not group_obj:
+                        Warning(f'interface-group "{group_name}" has no members!')
 
             if 'source' in config and 'group' in config['source']:
                 if len({'address_group', 'network_group', 'domain_group'} & set(config['source']['group'])) > 1:
