@@ -110,8 +110,10 @@
         type ifname
         flags interval
         auto-merge
-{%             if group_conf.interface is vyos_defined or includes %}
-        elements = { {{ group_conf.interface | nft_nested_group(includes, group.interface_group, 'interface') | quoted_join(",") }} }
+{%             set members = group_conf.interface | nft_nested_group(includes, group.interface_group, 'interface') %}
+{%             set members = members + (group_conf.vrf | nft_nested_group(includes, group.interface_group, 'vrf')) %}
+{%             if members %}
+        elements = { {{ members | quoted_join(",") }} }
 {%             endif %}
     }
 {%         endfor %}

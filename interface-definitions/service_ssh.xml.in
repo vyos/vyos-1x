@@ -306,7 +306,13 @@
               </valueHelp>
             </properties>
           </leafNode>
-          #include <include/vrf-multi.xml.i>
+          #include <include/interface/vrf-multi.xml.i>
+          <leafNode name="vrf">
+            <properties>
+              <help>VRF instance to start SSH server in ("default" for the default VRF)</help>
+            </properties>
+            <defaultValue>default</defaultValue>
+          </leafNode>
         </children>
       </node>
     </children>

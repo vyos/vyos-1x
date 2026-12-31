@@ -86,11 +86,15 @@ def merge_remaining(l: list, elementtree):
         rp = elementtree.xpath(path_str)
         if len(rp) > 1:
             for el in rp[1:]:
-                # in practice there will only be one child of the path,
-                # either defaultValue or Properties, since
-                # override_element() has already run
-                for child in el:
+                for child in list(el):
+                    # A second properties element would be invalid; leave a
+                    # help override in its own node for override-help
+                    if child.tag == 'properties' and rp[0].find('properties') is not None:
+                        continue
                     rp[0].append(deepcopy(child))
+                    el.remove(child)
+                if [c for c in el if isinstance(c.tag, str)]:
+                    continue
                 tmp = el.getparent()
                 tmp.remove(el)
                 clear_empty_path(tmp)

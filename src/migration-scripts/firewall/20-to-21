@@ -1,0 +1,47 @@
+# Copyright (C) VyOS Inc.
+#
+# This library is free software; you can redistribute it and/or
+# modify it under the terms of the GNU Lesser General Public
+# License as published by the Free Software Foundation; either
+# version 2.1 of the License, or (at your option) any later version.
+#
+# This library is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+# Lesser General Public License for more details.
+#
+# You should have received a copy of the GNU Lesser General Public License
+# along with this library.  If not, see <http://www.gnu.org/licenses/>.
+
+# T9179: VRF names are no longer accepted as interface-group interfaces.
+# Move them to the dedicated vrf node, otherwise the whole firewall
+# section fails validation on boot.
+#
+# set firewall group interface-group G1 interface V1
+# -> set firewall group interface-group G1 vrf V1
+
+from vyos.configtree import ConfigTree
+
+base = ['firewall', 'group', 'interface-group']
+vrf_base = ['vrf', 'name']
+
+def migrate(config: ConfigTree) -> None:
+    if not config.exists(base) or not config.exists(vrf_base):
+        # Nothing to do
+        return
+
+    vrfs = config.list_nodes(vrf_base)
+
+    for group in config.list_nodes(base):
+        if_path = base + [group, 'interface']
+        if not config.exists(if_path):
+            continue
+
+        for ifname in config.return_values(if_path):
+            if ifname not in vrfs:
+                continue
+            config.delete_value(if_path, ifname)
+            config.set(base + [group, 'vrf'], value=ifname, replace=False)
+
+        if config.exists(if_path) and not config.return_values(if_path):
+            config.delete(if_path)

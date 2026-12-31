@@ -142,6 +142,8 @@ def get_config(config=None):
         # Update nat and policy-route as firewall groups were updated
         set_dependents('group_resync', conf)
 
+    firewall['vrf_names'] = conf.list_nodes(['vrf', 'name'])
+
     firewall['geoip_sets'] = geoip_sets(firewall)
     firewall['geoip_updated'] = geoip_updated(conf)
     firewall['policy'] = conf.get_config_dict(
@@ -585,6 +587,12 @@ def verify(firewall):
                 groups = firewall['group'][group_type]
                 for group_name, group in groups.items():
                     verify_nested_group(group_name, group, groups, [])
+
+        for group_name, group in firewall['group'].get('interface_group', {}).items():
+            for vrf in group.get('vrf', []):
+                if vrf not in firewall['vrf_names']:
+                    raise ConfigError(f'interface-group "{group_name}" references '
+                                      f'non-existent VRF "{vrf}"')
 
         if 'remote_group' in firewall['group']:
             for group_name, group in firewall['group']['remote_group'].items():
