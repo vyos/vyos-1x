@@ -18,6 +18,7 @@ from copy import deepcopy
 from vyos.config import Config
 from vyos.configdep import set_dependents
 from vyos.configdep import call_dependents
+from vyos.defaults import systemd_services
 from vyos import ConfigError
 from vyos.utils.process import call
 
@@ -53,7 +54,8 @@ def generate(tz):
 
 def apply(tz):
     call('/usr/bin/timedatectl set-timezone {}'.format(tz['name']))
-    call('systemctl restart rsyslog')
+    systemd_service = systemd_services['syslog']
+    call(f'systemctl try-restart {systemd_service}')
 
     call_dependents()
 

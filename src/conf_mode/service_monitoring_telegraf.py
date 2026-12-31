@@ -497,6 +497,7 @@ def apply(monitoring):
     call('systemctl daemon-reload')
     if not monitoring:
         call(f'systemctl stop {systemd_service}')
+        call('systemctl try-restart rsyslog')
         return
 
     # we need to restart the service if e.g. the VRF name changed
@@ -507,7 +508,7 @@ def apply(monitoring):
     call(f'systemctl {systemd_action} {systemd_service}')
 
     # Telegraf include custom rsyslog config changes
-    call('systemctl reload-or-restart rsyslog')
+    call('systemctl try-restart rsyslog')
 
 if __name__ == '__main__':
     try:

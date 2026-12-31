@@ -717,6 +717,119 @@ class TestRSYSLOGService(VyOSUnitTestSHIM.TestCase):
         self.cli_delete(vrf_path)
         self.cli_commit()
 
+    def test_syslog_stays_stopped_on_unrelated_commits(self):
+        # T9835: changing time-zone or host-name must not start rsyslog.service
+        # when system syslog is not configured, ConditionPathExists must block
+        # starting without rsyslog.conf, and timezone changes must still restart
+        # rsyslog once syslog is active
+        tz_path = ['system', 'time-zone']
+        hostname_path = ['system', 'host-name']
+        orig_hostname = cmdl(['hostnamectl', '--static'])
+        test_hostname = (
+            'vyos-t9835-alt' if orig_hostname == 'vyos-t9835' else 'vyos-t9835'
+        )
+
+        try:
+            self.cli_delete(base_path)
+            self.cli_delete(tz_path)
+            self.cli_commit()
+
+            self.assertFalse(os.path.exists(RSYSLOG_CONF))
+            self.assertFalse(process_named_running(PROCESS_NAME))
+
+            # Timezone change must not start rsyslog.service or syslog.socket
+            self.cli_set(tz_path + ['America/Los_Angeles'])
+            self.cli_commit()
+
+            self.assertFalse(os.path.exists(RSYSLOG_CONF))
+            self.assertFalse(process_named_running(PROCESS_NAME))
+            self.assertEqual(
+                cmdl(['systemctl', 'is-active', 'rsyslog.service'], expect=[0, 3]),
+                'inactive',
+            )
+            self.assertEqual(
+                cmdl(['systemctl', 'is-active', 'syslog.socket'], expect=[0, 3]),
+                'inactive',
+            )
+
+            # Hostname change must not start rsyslog.service or syslog.socket
+            self.cli_set(hostname_path, value=test_hostname)
+            self.cli_commit()
+
+            self.assertFalse(os.path.exists(RSYSLOG_CONF))
+            self.assertFalse(process_named_running(PROCESS_NAME))
+            self.assertEqual(
+                cmdl(['systemctl', 'is-active', 'rsyslog.service'], expect=[0, 3]),
+                'inactive',
+            )
+            self.assertEqual(
+                cmdl(['systemctl', 'is-active', 'syslog.socket'], expect=[0, 3]),
+                'inactive',
+            )
+
+            # Direct start without rsyslog.conf must be skipped by ConditionPathExists
+            cmdl(['systemctl', 'start', 'rsyslog.service'], sudo=True)
+            self.assertFalse(process_named_running(PROCESS_NAME))
+            self.assertEqual(
+                cmdl(['systemctl', 'is-active', 'rsyslog.service'], expect=[0, 3]),
+                'inactive',
+            )
+            self.assertEqual(
+                cmdl(
+                    [
+                        'systemctl',
+                        'show',
+                        '--property=ConditionResult',
+                        '--value',
+                        'rsyslog.service',
+                    ]
+                ),
+                'no',
+            )
+            cmdl(['systemctl', 'stop', 'syslog.socket'], sudo=True)
+
+            # Re-enable syslog and verify a timezone change still restarts it
+            self.cli_set(base_path + ['local', 'facility', 'all', 'level', 'info'])
+            self.cli_commit()
+
+            self.assertTrue(process_named_running(PROCESS_NAME))
+            old_pid = cmdl(
+                [
+                    'systemctl',
+                    'show',
+                    '--property=MainPID',
+                    '--value',
+                    'rsyslog.service',
+                ]
+            )
+            self.assertTrue(old_pid.isdigit() and int(old_pid) > 0)
+
+            self.cli_delete(tz_path)
+            self.cli_commit()
+
+            self.assertTrue(process_named_running(PROCESS_NAME))
+            new_pid = cmdl(
+                [
+                    'systemctl',
+                    'show',
+                    '--property=MainPID',
+                    '--value',
+                    'rsyslog.service',
+                ]
+            )
+            self.assertTrue(new_pid.isdigit() and int(new_pid) > 0)
+            self.assertNotEqual(old_pid, new_pid)
+        finally:
+            self.cli_discard()
+            self.cli_delete(tz_path)
+            if orig_hostname:
+                self.cli_set(hostname_path, value=orig_hostname)
+            else:
+                self.cli_delete(hostname_path)
+            # Ensure syslog is running for tearDown() even if an assertion fails
+            self.cli_set(base_path + ['local', 'facility', 'all', 'level', 'info'])
+            self.cli_commit()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2, failfast=VyOSUnitTestSHIM.TestCase.debug_on())

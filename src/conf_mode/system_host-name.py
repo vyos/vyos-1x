@@ -174,7 +174,7 @@ def apply(config):
     # Restart services that use the hostname
     if hostname_new != hostname_old:
         tmp = systemd_services['syslog']
-        call(f'systemctl restart {tmp}')
+        call(f'systemctl try-restart {tmp}')
 
     # If SNMP is running, restart it too
     if process_named_running('snmpd') and config['snmpd_restart_required']:
