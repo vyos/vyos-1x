@@ -32,6 +32,7 @@ from vyos.template import render
 from vyos.utils.dict import dict_search
 from vyos.utils.process import call
 from vyos.utils.process import is_systemd_service_running
+from vyos.base import Warning
 from vyos import ConfigError
 from vyos import airbag
 airbag.enable()
@@ -62,6 +63,9 @@ def get_config(config=None):
         'host-uniq',
         'dhcpv6-options',
         'ipv6',
+        'idle-timeout',
+        'local-address',
+        'remote-address',
     ]:
         if is_node_changed(conf, base + [ifname, options]):
             pppoe.update({'shutdown_required': {}})
@@ -103,6 +107,10 @@ def verify(pppoe):
             ('address' in pppoe and 'dhcpv6' in pppoe['address'])):
         raise ConfigError('On-demand dialing cannot be used with IPv6, remove '
                           '"ipv6", "address dhcpv6" and "dhcpv6-options pd"')
+
+    if 'idle_timeout' in pppoe and 'connect_on_demand' not in pppoe:
+        Warning('PPPoE "idle-timeout" only applies with "connect-on-demand", '
+                'option ignored')
 
     # both MTU and MRU have default values, thus we do not need to check
     # if the key exists
