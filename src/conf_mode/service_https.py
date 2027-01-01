@@ -223,9 +223,11 @@ def generate(https):
         # available in the PKI. Serving the complete chain lets clients that do
         # not yet trust the issuing intermediate CA validate the presented
         # certificate. This mirrors the other PKI consumers (HAProxy, stunnel).
+        # A CA entry may hold only a CRL, skip those
         loaded_ca_certs = {
             load_certificate(cert_data['certificate'])
             for cert_data in dict_search('pki.ca', https, default={}).values()
+            if 'certificate' in cert_data
         }
 
         loaded_pki_cert = load_certificate(pki_cert['certificate'])
