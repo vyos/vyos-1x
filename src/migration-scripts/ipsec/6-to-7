@@ -116,7 +116,8 @@ def migrate(config: ConfigTree) -> None:
                     crl_data = f.read()
                     crl = load_crl(crl_data, wrap_tags=False)
 
-            if crl:
+            # A CRL without revoked certificates is falsy
+            if crl is not None and crl is not False:
                 crl_pem = encode_certificate(crl)
                 config.set(pki_base + ['ca', pki_name, 'crl'], value=wrapped_pem_to_config_value(crl_pem))
             else:
