@@ -604,8 +604,9 @@ def is_valid_openssh_private_key(raw_data, protected=False):
     return load_openssh_private_key(raw_data, passphrase=None, wrap_tags=True)
 
 def is_valid_crl(raw_data):
-    # If it loads correctly we're good, or return False
-    return load_crl(raw_data, wrap_tags=True)
+    # If it loads correctly we're good, or return False. The length of a CRL is
+    # its number of revoked certificates, thus one without any is falsy.
+    return load_crl(raw_data, wrap_tags=True) is not False
 
 def is_valid_dh_parameters(raw_data):
     # If it loads correctly we're good, or return False

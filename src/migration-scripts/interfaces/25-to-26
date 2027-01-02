@@ -239,7 +239,8 @@ def migrate(config: ConfigTree) -> None:
                 crl = load_crl(crl_data, wrap_tags=False) if crl_data else None
                 crl_ca_name = None
 
-                if crl:
+                # A CRL without revoked certificates is falsy
+                if crl is not None and crl is not False:
                     for ca_name, ca_cert in ca_certs.items():
                         if verify_crl(crl, ca_cert):
                             crl_ca_name = ca_name

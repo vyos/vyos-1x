@@ -16,6 +16,12 @@
 
 import unittest
 
+from datetime import datetime
+from datetime import timedelta
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
+
 from base_vyostest_shim import VyOSUnitTestSHIM
 from vyos.configsession import ConfigSessionError
 
@@ -23,6 +29,7 @@ from vyos.pki import create_certificate
 from vyos.pki import create_certificate_request
 from vyos.pki import encode_certificate
 from vyos.pki import encode_public_key
+from vyos.pki import load_certificate
 from vyos.pki import load_private_key
 from vyos.utils.file import read_file
 
@@ -421,6 +428,26 @@ class TestPKI(VyOSUnitTestSHIM.TestCase):
     def test_invalid_ca_valid_certificate(self):
         self.cli_set(base_path + ['ca', 'invalid-ca', 'certificate', valid_cert.replace('\n','')])
 
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+
+    def test_ca_crl_without_revoked_certificates(self):
+        # A new CA publishes a CRL that lists nobody yet, it is a valid CRL
+        ca_cert = load_certificate(valid_ca_cert.replace('\n',''))
+        ca_key = load_private_key(valid_ca_private_key.replace('\n',''))
+        crl = x509.CertificateRevocationListBuilder() \
+            .issuer_name(ca_cert.subject) \
+            .last_update(datetime.today()) \
+            .next_update(datetime.today() + timedelta(days=1)) \
+            .sign(ca_key, hashes.SHA256())
+        crl_data = ''.join(encode_certificate(crl).strip().split('\n')[1:-1])
+
+        self.cli_set(base_path + ['ca', 'smoketest', 'certificate', valid_ca_cert.replace('\n','')])
+        self.cli_set(base_path + ['ca', 'smoketest', 'crl', crl_data])
+        self.cli_commit()
+
+        # What is no CRL at all is still refused
+        self.cli_set(base_path + ['ca', 'smoketest', 'crl', valid_dh_params.replace('\n','')])
         with self.assertRaises(ConfigSessionError):
             self.cli_commit()
 
