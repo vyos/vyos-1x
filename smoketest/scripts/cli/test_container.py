@@ -214,6 +214,61 @@ class TestContainer(VyOSUnitTestSHIM.TestCase):
         l = cmd_to_json(['container', 'inspect', cont_name])
         self.assertEqual(l['Config']['Cmd'], ['env', 'A=100%', 'B=a%2Fb', 'sleep', '3600'])
 
+    def test_entrypoint_with_arguments(self):
+        cont_name = 'entrypoint-test'
+
+        self.cli_set(base_path + ['name', cont_name, 'allow-host-networks'])
+        self.cli_set(base_path + ['name', cont_name, 'image', busybox_image])
+        self.cli_set(base_path + ['name', cont_name, 'stop-timeout', '1'])
+        # T9947: a multi-word entrypoint must not become a single program name
+        self.cli_set(base_path + ['name', cont_name, 'entrypoint', 'env A=a%2Fb sleep 3600'])
+        self.cli_commit()
+
+        self.assertTrue(self.is_running(cont_name))
+
+        l = cmd_to_json(['container', 'inspect', cont_name])
+        self.assertEqual(l['Config']['Entrypoint'], ['env', 'A=a%2Fb', 'sleep', '3600'])
+
+    def test_entrypoint_unmatched_quote(self):
+        cont_name = 'entrypoint-quote'
+
+        self.cli_set(base_path + ['name', cont_name, 'allow-host-networks'])
+        self.cli_set(base_path + ['name', cont_name, 'image', busybox_image])
+        self.cli_set(base_path + ['name', cont_name, 'stop-timeout', '1'])
+        self.cli_set(base_path + ['name', cont_name, 'entrypoint', 'sh -c &apos;sleep 3600'])
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+
+        self.cli_set(base_path + ['name', cont_name, 'entrypoint', 'sh -c &apos;sleep 3600&apos;'])
+        self.cli_commit()
+        self.assertTrue(self.is_running(cont_name))
+
+    def test_quoted_values(self):
+        cont_name = 'quote-test'
+        env_value = 'say "hi" it\'s 100% a\\b'
+
+        self.cli_set(base_path + ['name', cont_name, 'allow-host-networks'])
+        self.cli_set(base_path + ['name', cont_name, 'image', busybox_image])
+        self.cli_set(base_path + ['name', cont_name, 'stop-timeout', '1'])
+        # T9947: &quot; and &apos; stand in for real quotes
+        self.cli_set(base_path + ['name', cont_name, 'entrypoint', 'env &quot;Q=a b&quot;'])
+        self.cli_set(base_path + ['name', cont_name, 'command', 'sh -c &apos;sleep 3600&apos;'])
+        self.cli_set(base_path + ['name', cont_name, 'environment', 'E1', 'value',
+                                  'say &quot;hi&quot; it&apos;s 100% a\\\\b'])
+        self.cli_set(base_path + ['name', cont_name, 'label', 'l1', 'value', 'a &quot;b&quot;'])
+        self.cli_set(base_path + ['name', cont_name, 'health-check', 'command',
+                                  'test -n &quot;a b%&quot;'])
+        self.cli_commit()
+
+        self.assertTrue(self.is_running(cont_name))
+
+        l = cmd_to_json(['container', 'inspect', cont_name])
+        self.assertEqual(l['Config']['Entrypoint'], ['env', 'Q=a b'])
+        self.assertEqual(l['Config']['Cmd'], ['sh', '-c', 'sleep 3600'])
+        self.assertIn(f'E1={env_value}', l['Config']['Env'])
+        self.assertEqual(l['Config']['Labels']['l1'], 'a "b"')
+        self.assertEqual(l['Config']['Healthcheck']['Test'], ['CMD-SHELL', 'test -n "a b%"'])
+
     def test_name_server(self):
         cont_name = 'dns-test'
         net_name = 'net-test'

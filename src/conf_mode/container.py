@@ -55,6 +55,31 @@ config_storage = '/etc/containers/storage.conf'
 quadlet_unit_path = '/run/containers/systemd'
 
 
+def _unescape_quotes(value):
+    # Some CLI nodes cannot hold quotes - users enter &quot; and &apos; instead
+    return value.replace('&quot;', '"').replace('&apos;', "'")
+
+
+def _split_entrypoint(entrypoint):
+    import shlex
+    return shlex.split(_unescape_quotes(entrypoint))
+
+
+def _quadlet_quote(value):
+    # Environment= and Label= unquote values and resolve backslash escapes.
+    # Backslashes are left alone so escapes keep working as in VyOS 1.5.
+    value = _unescape_quotes(value).replace('"', '\\"')
+    return f'"{_escape_percent(value)}"'
+
+
+def _escape_percent(value):
+    import re
+    # systemd treats '%' as a specifier prefix in unit files, so a lone '%'
+    # must be doubled to reach the container unchanged. An already escaped
+    # '%%' is kept as is, so existing configurations keep working.
+    return re.sub(r'%%|%', '%%', value)
+
+
 def _cmdl(command):
     if os.path.exists('/tmp/vyos.container.debug'):
         print(command)
@@ -157,6 +182,12 @@ def verify(container):
                 cores = get_core_count()
                 if Decimal(container_config['cpu_quota']) > cores:
                     raise ConfigError(f'Cannot set limit to more cores than available "{name}"!')
+
+            if 'entrypoint' in container_config:
+                try:
+                    _split_entrypoint(container_config['entrypoint'])
+                except ValueError as e:
+                    raise ConfigError(f'Container "{name}" entrypoint cannot be parsed: {e}!')
 
             # A trailing backslash continues Exec= onto the next quadlet line
             for key in ['command', 'arguments']:
@@ -443,7 +474,7 @@ def generate_network_options(name, network_config):
     return out
 
 def generate_quadlet_options(name, container_config, host_ident, network_config):
-    import re
+    import json
 
     out = [
         f'ContainerName={name}',
@@ -480,10 +511,7 @@ def generate_quadlet_options(name, container_config, host_ident, network_config)
         exec_parts.append(container_config['arguments'].strip())
 
     if exec_parts:
-        # systemd treats '%' as a specifier prefix in unit files, so a lone '%'
-        # must be doubled to reach the container unchanged. An already escaped
-        # '%%' is kept as is, so existing configurations keep working.
-        exec_line = re.sub(r'%%|%', '%%', ' '.join(exec_parts))
+        exec_line = _escape_percent(_unescape_quotes(' '.join(exec_parts)))
         out.append(f'Exec={exec_line}')
 
     if 'device' in container_config:
@@ -493,17 +521,19 @@ def generate_quadlet_options(name, container_config, host_ident, network_config)
             out.append(f'AddDevice={source_dev}:{dest_dev}')
 
     if 'entrypoint' in container_config:
-        entrypoint = container_config['entrypoint']
-        out.append(f'Entrypoint={entrypoint}')
+        # Podman takes a JSON list as the argument vector, anything else as
+        # the name of a single executable
+        entrypoint = json.dumps(_split_entrypoint(container_config['entrypoint']))
+        out.append(f'Entrypoint={_escape_percent(entrypoint)}')
 
     if 'environment' in container_config:
         for k, v in container_config['environment'].items():
-            out.append(f'Environment={k}="{v["value"]}"')
+            out.append(f'Environment={k}={_quadlet_quote(v["value"])}')
 
     if 'health_check' in container_config:
         if 'command' in container_config['health_check']:
-            health_cmd = container_config['health_check']['command']
-            out.append(f'HealthCmd={health_cmd}')
+            health_cmd = _unescape_quotes(container_config['health_check']['command'])
+            out.append(f'HealthCmd={_escape_percent(health_cmd)}')
         if 'interval' in container_config['health_check']:
             health_int = container_config['health_check']['interval']
             if health_int != 'disable':
@@ -524,7 +554,7 @@ def generate_quadlet_options(name, container_config, host_ident, network_config)
 
     if 'label' in container_config:
         for k, v in container_config['label'].items():
-            out.append(f'Label={k}="{v["value"]}"')
+            out.append(f'Label={k}={_quadlet_quote(v["value"])}')
 
     if 'name_server' in container_config:
         for ns in container_config['name_server']:
