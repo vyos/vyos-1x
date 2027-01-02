@@ -32,8 +32,10 @@ def raid_set_members(raid_set_name: str):
     """
     with open('/proc/mdstat') as f:
         for line in f:
-            if line.startswith(raid_set_name):
-                return [l.split('[')[0] for l in line.split()[4:]]
+            fields = line.split()
+            if fields and fields[0] == raid_set_name:
+                # State and personality fields vary; only members carry [index]
+                return [l.split('[')[0] for l in fields[2:] if '[' in l]
     return []
 
 def partitions():
