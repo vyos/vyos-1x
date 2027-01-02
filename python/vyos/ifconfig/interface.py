@@ -17,6 +17,7 @@ import os
 import re
 import json
 
+from contextlib import suppress
 from copy import deepcopy
 from glob import glob
 
@@ -1779,8 +1780,10 @@ class Interface(Control):
             if os.path.isfile(config_file):
                 netns = self.config['netns'] if 'netns' in self.config else None
                 stop_systemd_unit(systemd_service, netns=netns)
-                os.remove(config_file)
-            if os.path.isfile(script_file):
+                # A ppp link-up hook may have removed it in the meantime
+                with suppress(FileNotFoundError):
+                    os.remove(config_file)
+            with suppress(FileNotFoundError):
                 os.remove(script_file)
 
         return None

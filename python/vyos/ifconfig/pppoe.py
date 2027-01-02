@@ -110,7 +110,9 @@ class PPPoEIf(Interface):
         # not require an 'address dhcpv6' CLI option as with other interfaces
         if 'dhcpv6_options' in config and 'pd' in config['dhcpv6_options']:
             self.set_dhcpv6(True)
-        else:
+        elif 'dhcpv6' not in config.get('address', []):
+            # Stopped here as del_addr() is a NOOP on PPPoE. A running client
+            # for "address dhcpv6" is left alone, super().update() keeps it.
             self.set_dhcpv6(False)
 
         super().update(config)
