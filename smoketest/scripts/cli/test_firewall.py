@@ -2270,6 +2270,50 @@ class TestFirewall(VyOSUnitTestSHIM.TestCase):
         with self.assertRaises(ConfigSessionError):
             self.cli_commit()
 
+    def test_shared_jump_target_validation(self):
+        base = ['firewall', 'ipv4']
+        jumps = [
+            (['forward', 'filter'], '10', 'smoketest-shared-1'),
+            (['name', 'smoketest-shared-1'], '10', 'smoketest-shared-2a'),
+            (['name', 'smoketest-shared-1'], '20', 'smoketest-shared-2b'),
+            (['name', 'smoketest-shared-2a'], '10', 'smoketest-shared-3'),
+            (['name', 'smoketest-shared-2b'], '10', 'smoketest-shared-3'),
+        ]
+        for chain, rule, target in jumps:
+            self.cli_set(base + chain + ['rule', rule, 'action', 'jump'])
+            self.cli_set(base + chain + ['rule', rule, 'jump-target', target])
+        self.cli_set(
+            base + ['name', 'smoketest-shared-3', 'rule', '10', 'action', 'accept']
+        )
+
+        # T8253: several chains jumping to the same target is not a loop
+        self.cli_commit()
+
+        for chain in ['smoketest-shared-2a', 'smoketest-shared-2b']:
+            self.verify_nftables_chain(
+                [['jump NAME_smoketest-shared-3']], 'ip vyos_filter', f'NAME_{chain}'
+            )
+
+        # A real loop behind the shared target must still be rejected
+        self.cli_set(
+            base + ['name', 'smoketest-shared-3', 'rule', '20', 'action', 'jump']
+        )
+        self.cli_set(
+            base
+            + [
+                'name',
+                'smoketest-shared-3',
+                'rule',
+                '20',
+                'jump-target',
+                'smoketest-shared-2a',
+            ]
+        )
+        with self.assertRaisesRegex(
+            ConfigSessionError, 'Loop detected in jump-targets'
+        ):
+            self.cli_commit()
+
     def test_gre_match(self):
         name = 'smoketest-gre'
 

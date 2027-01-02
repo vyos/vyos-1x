@@ -179,37 +179,54 @@ def get_config(config=None):
     return firewall
 
 def verify_jump_target(firewall, hook, jump_target, family, recursive=False):
-    targets_seen = []
-    targets_pending = [jump_target]
+    # Output hook types will not tolerate 'meta ipsec exists' matches even in jump targets:
+    no_ipsec_in = hook in ('output',)
+    # Longest path of jumps below each target that has been completely verified
+    longest_paths = {}
 
-    while targets_pending:
-        target = targets_pending.pop()
-
-        if 'name' not in firewall[family]:
-            raise ConfigError(f'Invalid jump-target. Firewall {family} name {target} does not exist on the system')
-        elif target not in dict_search_args(firewall, family, 'name'):
+    def verify_target(target, parents):
+        if target not in (dict_search_args(firewall, family, 'name') or {}):
             raise ConfigError(f'Invalid jump-target. Firewall {family} name {target} does not exist on the system')
 
-        target_rules = dict_search_args(firewall, family, 'name', target, 'rule')
-        no_ipsec_in = hook in ('output', )
+        path = parents + [target]
+        longest_child_path = []
 
-        if target_rules:
-            for target_rule_conf in target_rules.values():
-                # Output hook types will not tolerate 'meta ipsec exists' matches even in jump targets:
-                if no_ipsec_in and (dict_search_args(target_rule_conf, 'ipsec', 'match_ipsec_in') is not None \
-                                    or dict_search_args(target_rule_conf, 'ipsec', 'match_none_in') is not None):
-                    raise ConfigError(f'Invalid jump-target for {hook}. Firewall {family} name {target} rules contain incompatible ipsec inbound matches')
-                # Make sure we're not looping back on ourselves somewhere:
-                if recursive and 'jump_target' in target_rule_conf:
-                    child_target = target_rule_conf['jump_target']
-                    if child_target in targets_seen:
-                        raise ConfigError(f'Loop detected in jump-targets, firewall {family} name {target} refers to previously traversed {family} name {child_target}')
-                    targets_pending.append(child_target)
-                    if len(targets_seen) == 7:
-                        path_txt = ' -> '.join(targets_seen)
-                        Warning(f'Deep nesting of jump targets has reached 8 levels deep, following the path {path_txt} -> {child_target}!')
+        target_rules = dict_search_args(firewall, family, 'name', target, 'rule') or {}
+        for target_rule_conf in target_rules.values():
+            if no_ipsec_in and (
+                dict_search_args(target_rule_conf, 'ipsec', 'match_ipsec_in')
+                is not None
+                or dict_search_args(target_rule_conf, 'ipsec', 'match_none_in')
+                is not None
+            ):
+                raise ConfigError(
+                    f'Invalid jump-target for {hook}. Firewall {family} name {target} rules contain incompatible ipsec inbound matches'
+                )
 
-        targets_seen.append(target)
+            if recursive and 'jump_target' in target_rule_conf:
+                child_target = target_rule_conf['jump_target']
+                # Only a jump back into the current path is a loop, several
+                # chains may jump to the same target:
+                if child_target in path:
+                    raise ConfigError(
+                        f'Loop detected in jump-targets, firewall {family} name {target} refers to previously traversed {family} name {child_target}'
+                    )
+                if child_target not in longest_paths:
+                    verify_target(child_target, path)
+                longest_child_path = max(
+                    longest_child_path, longest_paths[child_target], key=len
+                )
+
+        longest_paths[target] = [target] + longest_child_path
+
+    verify_target(jump_target, [])
+
+    if len(longest_paths[jump_target]) > 8:
+        path_txt = ' -> '.join(longest_paths[jump_target])
+        Warning(
+            f'Deep nesting of jump targets has reached 8 levels deep, following the path {path_txt}!'
+        )
+
 
 def is_node_empty(rule_conf):
     is_empty_list = []
