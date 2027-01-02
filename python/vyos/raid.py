@@ -32,8 +32,10 @@ def raid_set_members(raid_set_name: str):
     """
     with open('/proc/mdstat') as f:
         for line in f:
-            if line.startswith(raid_set_name):
-                return [l.split('[')[0] for l in line.split()[4:]]
+            fields = line.split()
+            if fields and fields[0] == raid_set_name:
+                # State and personality fields vary; only members carry [index]
+                return [l.split('[')[0] for l in fields[2:] if '[' in l]
     return []
 
 def partitions():
@@ -59,7 +61,18 @@ def add_raid_member(raid_set_name: str, member: str, by_id: bool = False):
         raise ValueError(f"Partition {member} does not exist")
     if member in raid_set_members(raid_set_name):
         raise ValueError(f"Partition {member} is already a member of RAID set {raid_set_name}")
-    cmdl(['mdadm', '--add', f'/dev/{raid_set_name}', f'/dev/{member}'], stderr=STDOUT)
+    try:
+        cmdl(['mdadm', '--add', f'/dev/{raid_set_name}', f'/dev/{member}'], stderr=STDOUT)
+    except OSError:
+        from os.path import exists
+        # mdadm --add closes the partition before the add ioctl; the udev-triggered
+        # "mdadm --incremental" may claim or add it first, failing ours with EBUSY
+        try:
+            udev_settle()
+        except OSError:
+            pass
+        if not exists(f'/sys/block/{raid_set_name}/md/dev-{member}'):
+            raise
     disk = cmdl(['lsblk', '-ndo', 'PKNAME', f'/dev/{member}'])
     if is_uefi_system():
         _install_esp(f'/dev/{disk}')
