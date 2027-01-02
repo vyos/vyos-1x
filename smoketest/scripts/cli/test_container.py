@@ -256,8 +256,9 @@ class TestContainer(VyOSUnitTestSHIM.TestCase):
         self.cli_set(base_path + ['name', cont_name, 'environment', 'E1', 'value',
                                   'say &quot;hi&quot; it&apos;s 100% a\\\\b'])
         self.cli_set(base_path + ['name', cont_name, 'label', 'l1', 'value', 'a &quot;b&quot;'])
+        # quadlet strips quotes around the whole value unless it is a JSON list
         self.cli_set(base_path + ['name', cont_name, 'health-check', 'command',
-                                  'test -n &quot;a b%&quot;'])
+                                  '&quot;/bin/test&quot; -n &quot;a b%&quot;'])
         self.cli_commit()
 
         self.assertTrue(self.is_running(cont_name))
@@ -267,7 +268,10 @@ class TestContainer(VyOSUnitTestSHIM.TestCase):
         self.assertEqual(l['Config']['Cmd'], ['sh', '-c', 'sleep 3600'])
         self.assertIn(f'E1={env_value}', l['Config']['Env'])
         self.assertEqual(l['Config']['Labels']['l1'], 'a "b"')
-        self.assertEqual(l['Config']['Healthcheck']['Test'], ['CMD-SHELL', 'test -n "a b%"'])
+        self.assertEqual(l['Config']['Healthcheck']['Test'],
+                         ['CMD-SHELL', '"/bin/test" -n "a b%"'])
+        # fails if the command reached the container with broken quoting
+        cmdl(['podman', 'healthcheck', 'run', cont_name], sudo=True)
 
     def test_name_server(self):
         cont_name = 'dns-test'

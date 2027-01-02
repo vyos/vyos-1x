@@ -12,6 +12,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+import json
 import os
 
 from decimal import Decimal
@@ -70,6 +71,21 @@ def _quadlet_quote(value):
     # Backslashes are left alone so escapes keep working as in VyOS 1.5.
     value = _unescape_quotes(value).replace('"', '\\"')
     return f'"{_escape_percent(value)}"'
+
+
+def _health_cmd(command):
+    # Quadlet strips a pair of quotes around the whole HealthCmd= value, but
+    # not from a JSON list, which Podman keeps as the check as it is
+    command = _unescape_quotes(command)
+    if command.split(' ', 1)[0].upper() in ['CMD', 'CMD-SHELL', 'NONE']:
+        return command
+    try:
+        tmp = json.loads(command)
+        if isinstance(tmp, list) and all(isinstance(arg, str) for arg in tmp):
+            return command
+    except ValueError:
+        pass
+    return json.dumps(['CMD-SHELL', command])
 
 
 def _escape_percent(value):
@@ -474,8 +490,6 @@ def generate_network_options(name, network_config):
     return out
 
 def generate_quadlet_options(name, container_config, host_ident, network_config):
-    import json
-
     out = [
         f'ContainerName={name}',
         f'Image={container_config["image"]}',
@@ -532,7 +546,7 @@ def generate_quadlet_options(name, container_config, host_ident, network_config)
 
     if 'health_check' in container_config:
         if 'command' in container_config['health_check']:
-            health_cmd = _unescape_quotes(container_config['health_check']['command'])
+            health_cmd = _health_cmd(container_config['health_check']['command'])
             out.append(f'HealthCmd={_escape_percent(health_cmd)}')
         if 'interval' in container_config['health_check']:
             health_int = container_config['health_check']['interval']
