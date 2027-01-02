@@ -102,6 +102,66 @@ class VEthInterfaceTest(BasicInterfaceTest.TestCase):
             self.cli_delete(['service', 'dhcpv6-server'])
             self.cli_commit()
 
+    def test_dhcp_client_mtu_offered(self):
+        # A configured MTU replaces the one offered by the DHCP server, an
+        # XML default MTU or "dhcp-options mtu" lets the offered one apply
+        client, server = 'veth0', 'veth1'
+        # Kea keeps leases when its config is deleted - stay clear of the
+        # addresses other tests in this file lease
+        lease = '203.0.113.100'
+        offered_mtu = '9000'
+        configured_mtu = '1450'
+        client_path = self._base_path + [client]
+        server_path = ['service', 'dhcp-server', 'shared-network-name', 'MTU',
+                       'subnet', '203.0.113.0/24']
+
+        def live_mtu():
+            return read_file(f'/sys/class/net/{client}/mtu')
+
+        def rebind(expected):
+            # Applying the MTU on a new bind, from a value nothing else sets,
+            # shows the outcome is the DHCP client's and not the commit's
+            rc_cmd(f'sudo ip link set dev {client} mtu 1300')
+            rc_cmd(f'sudo systemctl restart dhclient@{client}.service')
+            self.wait_for_result(live_mtu, expected, timeout=30)
+            self.assertEqual(live_mtu(), expected)
+
+        for interface in self._interfaces:
+            for option in self._options.get(interface, []):
+                self.cli_set(self._base_path + [interface] + option.split())
+        self.cli_set(self._base_path + [server, 'address', '203.0.113.1/24'])
+        self.cli_set(['service', 'dhcp-server', 'listen-interface', server])
+        self.cli_set(server_path + ['subnet-id', '1'])
+        self.cli_set(server_path + ['option', 'interface-mtu', offered_mtu])
+        self.cli_set(server_path + ['range', '0', 'start', lease])
+        self.cli_set(server_path + ['range', '0', 'stop', lease])
+
+        self.cli_set(client_path + ['address', 'dhcp'])
+        self.cli_set(client_path + ['mtu', configured_mtu])
+        self.cli_commit()
+
+        try:
+            self.wait_for_result(lambda: is_intf_addr_assigned(client, lease), True,
+                                 timeout=30)
+            self.assertTrue(is_intf_addr_assigned(client, lease))
+            rebind(configured_mtu)
+
+            self.cli_set(client_path + ['dhcp-options', 'mtu'])
+            self.cli_commit()
+            rebind(offered_mtu)
+
+            # Only the XML default MTU remains
+            self.cli_delete(client_path + ['dhcp-options'])
+            self.cli_delete(client_path + ['mtu'])
+            self.cli_commit()
+            rebind(offered_mtu)
+        finally:
+            # Stop the client first, so its release reaches the server
+            self.cli_delete(client_path + ['address'])
+            self.cli_commit()
+            self.cli_delete(['service', 'dhcp-server'])
+            self.cli_commit()
+
     # T9675: DHCP(v6) clients run on a bridge whose only member is veth0, so
     # taking veth0 down drops the carrier of an interface vyos-netlinkd acts on
     # without disabling it. veth1 serves DHCP, DHCPv6 and a delegated prefix,

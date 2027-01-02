@@ -245,6 +245,12 @@ class BridgeInterfaceTest(BasicInterfaceTest.TestCase):
             self.cli_set(base + ['enable-vlan'])
         super().test_vif_8021q_mtu_limits()
 
+    def test_dhcp_client_mtu(self):
+        for interface in self._interfaces:
+            base = self._base_path + [interface]
+            self.cli_set(base + ['enable-vlan'])
+        super().test_dhcp_client_mtu()
+
     def test_bridge_vlan_filter(self):
         vifs = ['10', '20', '30', '40']
         native_vlan = '20'

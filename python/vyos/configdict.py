@@ -561,6 +561,10 @@ def get_interface_dict(config, base, ifname='', recursive_defaults=True, with_pk
             if 'dhcp_options' in dict:
                 del dict['dhcp_options']
 
+        # An XML default MTU must not override the MTU offered by DHCP
+        if dict.from_defaults(['mtu']):
+            dict.update({'mtu_implicit' : {}})
+
     # Add interface instance name into dictionary
     dict.update({'ifname': ifname})
 
