@@ -215,6 +215,8 @@ def get_config(config=None):
     # ethernet MTU is e.g. 1450 bytes, thus we clamp this to the adapters
     # maximum MTU value or 1500 bytes - whatever is lower
     if 'mtu' not in ethernet:
+        # Fallback MTU must not override the MTU offered by DHCP
+        ethernet['mtu_implicit'] = {}
         try:
             ethernet['mtu'] = '1500'
             max_mtu = EthernetIf(ifname).get_max_mtu()

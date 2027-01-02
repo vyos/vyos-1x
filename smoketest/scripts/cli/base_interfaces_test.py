@@ -369,6 +369,57 @@ class BasicInterfaceTest:
                     dhclient_process_name, interface, dhclient_pid)
                 self.assertIn(f'-e\x00IF_METRIC={distance}', cmdline)
 
+        def test_dhcp_client_mtu(self):
+            # Only an explicitly configured MTU may replace the one offered by
+            # the DHCP server - not a default, and not with "dhcp-options mtu"
+            if not self._test_dhcp or not self._test_mtu:
+                self.skipTest(MSG_TESTCASE_UNSUPPORTED)
+
+            marker = 'vyos-interface-mtu'
+            dhcp_interfaces = []
+            for interface in self._interfaces:
+                for option in self._options.get(interface, []):
+                    self.cli_set(self._base_path + [interface] + option.split())
+
+                paths = [([interface], interface)]
+                if self._test_vlan:
+                    vif = self._vlan_range[0]
+                    paths.append(([interface, 'vif', vif], f'{interface}.{vif}'))
+                if self._test_qinq:
+                    vif_s = self._qinq_range[0]
+                    vif_c = self._vlan_range[0]
+                    self.cli_set(self._base_path + [interface, 'vif-s', vif_s, 'mtu', self._mtu])
+                    paths.append(([interface, 'vif-s', vif_s, 'vif-c', vif_c],
+                                  f'{interface}.{vif_s}.{vif_c}'))
+
+                for path, ifname in paths:
+                    self.cli_set(self._base_path + path + ['address', 'dhcp'])
+                    self.cli_set(self._base_path + path + ['mtu', self._mtu])
+                    dhcp_interfaces.append((path, ifname))
+
+            self.cli_commit()
+
+            for _, ifname in dhcp_interfaces:
+                dhclient_config = read_file(f'{dhclient_base_dir}/dhclient_{ifname}.conf')
+                self.assertIn(f'# {marker} {self._mtu}\n', dhclient_config)
+
+            for path, _ in dhcp_interfaces:
+                self.cli_set(self._base_path + path + ['dhcp-options', 'mtu'])
+            self.cli_commit()
+
+            for _, ifname in dhcp_interfaces:
+                dhclient_config = read_file(f'{dhclient_base_dir}/dhclient_{ifname}.conf')
+                self.assertNotIn(marker, dhclient_config)
+
+            for path, _ in dhcp_interfaces:
+                self.cli_delete(self._base_path + path + ['dhcp-options', 'mtu'])
+                self.cli_delete(self._base_path + path + ['mtu'])
+            self.cli_commit()
+
+            for _, ifname in dhcp_interfaces:
+                dhclient_config = read_file(f'{dhclient_base_dir}/dhclient_{ifname}.conf')
+                self.assertNotIn(marker, dhclient_config)
+
         def test_dhcp_vrf(self):
             if not self._test_dhcp or not self._test_vrf:
                 self.skipTest(MSG_TESTCASE_UNSUPPORTED)
